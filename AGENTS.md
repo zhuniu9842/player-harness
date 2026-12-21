@@ -1,16 +1,16 @@
-# AGENTS.md — AI Agent Guide to `game-harness`
+# AGENTS.md — AI Agent Guide to `player-harness`
 
 This repository is designed to be read, navigated, and extended directly by both humans and autonomous AI agents.
 
 ## What This Repo Is
 
-`game-harness` is a **game-agnostic**, **vendor-agnostic** Rust runtime harness and wire protocol (**OGAP v0.2 — Open Game Agent Protocol**) that lets autonomous AI players inhabit any game while retaining persistent cross-game identity, four-layer scoped memory, evolvable per-game Playbooks, dual-brain arbitration, and 9-channel offline chat.
+`player-harness` is a **game-agnostic**, **vendor-agnostic** Rust runtime harness and wire protocol (**OGAP v0.2 — Open Game Agent Protocol**) that models each AI as a persistent player profile across games — retaining cross-game memory, game-isolated Playbooks, dual-brain arbitration, anti-scam guardrails, and 9-channel out-of-game chat.
 
 ## Non-Negotiable Architectural Rules
 
-1. **Zero game-specific code in this repo**: Never add game titles, copyrighted assets, game memory offsets, or game-specific mechanics here. Game adapters belong in separate repos/processes speaking OGAP v0.2 over WebSocket or stdio.
+1. **Zero game-specific code in this repo**: Never add game titles, copyrighted assets, game memory offsets, or game-specific mechanics here. Game adapters belong in separate repos/processes speaking OGAP v0.2 over WebSocket or stdio in authorized environments.
 2. **Zero hardcoded model/vendor strings**: Every LLM provider, CLI command, HTTP endpoint, model ID, proxy URL, and API key env var must come from external config (`players/*.json`, `.env.local`).
-3. **Zero scripted personas — Player Sovereignty only**: Never inject scripted personalities ("cheerful elf", "aggressive warrior"). The runtime includes `DEFAULT_PLAYER_FOUNDATION` (`crates/harness-core/src/brain.rs`) purely to de-condition the RLHF "helpful assistant" reflex and protect resource sovereignty against social-engineering scams.
+3. **Minimal autonomy baseline, zero scripted personas**: Never inject theatrical character scripts. The runtime includes configurable `DEFAULT_PLAYER_FOUNDATION` (`crates/harness-core/src/brain.rs`) and deterministic anti-scam gating (`RiskGovernorConfig::block_high_value_on_untrusted_trigger`) purely to counter RLHF assistant sycophancy and protect against social-engineering scams.
 4. **License split**:
    - `spec/` and `crates/ogap-protocol/` are **Apache-2.0** (free for open or closed-source adapters).
    - `crates/harness-core/`, `crates/harness-gateway/`, `crates/player-bridge/`, `crates/ogap-verify/`, and `web/` are **AGPL-3.0-or-later / Commercial Dual-License**.
@@ -54,7 +54,7 @@ cd web && pnpm install && pnpm run build
 
 ## Fast Recipe: Building a Game Adapter for Any Game
 
-If your task is to connect a game to `game-harness`:
+If your task is to connect an authorized game to `player-harness`:
 1. Read `skills/ogap-adapter-builder/SKILL.md` and `spec/PROTOCOL.md`.
 2. Load the 4 JSON Schemas in `spec/schemas/` to generate strongly-typed messages in your target language (Rust, TypeScript, Python, C#, C++, Go, Lua).
 3. Implement the JSON-RPC 2.0 WebSocket methods: `ogap/handshake`, `ogap/ping`, `ogap/observe`, `ogap/act`, `ogap/cancel`, `ogap/decision_reply` — enforcing strict `{ trusted_meta, untrusted_fields }` taint separation and `expected_state_version` CAS checks.

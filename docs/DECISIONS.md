@@ -2,7 +2,7 @@
 
 ## ADR-001: Split Open-Source Licensing & Game-Agnostic Repository Boundary
 - **Decision**:
-  - `game-harness` contains **zero** game-specific code, zero copyrighted game assets, and zero hardcoded model/vendor credentials.
+  - `player-harness` contains **zero** game-specific code, zero copyrighted game assets, and zero hardcoded model/vendor credentials.
   - **Protocol & Schemas (`spec/` + `crates/ogap-protocol/`)**: Licensed under **Apache License 2.0** so game studios, indie developers, and community contributors can implement OGAP v0.2 adapters in any language, open or closed source, with zero copyleft friction.
   - **Core Runtime & Web Console (`crates/harness-*`, `crates/player-bridge`, `crates/ogap-verify`, `web/`)**: Dual-licensed under **GNU AGPL-3.0-or-later** + **Commercial License** (`COMMERCIAL.md`). Free for individuals, researchers, and open-source deployments; proprietary/closed-source commercial services can obtain a commercial license.
   - All game-specific adapters live in separate repositories and separate OS processes communicating exclusively over OGAP v0.2.
@@ -11,7 +11,7 @@
 - **Decision**:
   - External agent runtimes can connect to the harness over standard **MCP** (`--mcp` stdio mode); game adapters connect over **OGAP v0.2** (JSON-RPC 2.0 over WebSocket/stdio).
   - OGAP v0.2 adds real-time gaming primitives missing from generic tool-call protocols: `DecisionFrame` (`frame_id`, `state_version`, `ttl_ms`), `ogap/cancel` preemption, idempotent `trace_id`, CAS `expected_state_version` transaction locks, UI `modal_lock` & `concurrency_group` arbitration, and mandatory `{ trusted_meta, untrusted_fields }` taint separation.
-  - Instead of maintaining heavy per-language SDKs by hand, `game-harness` ships **machine-readable JSON Schemas (`spec/schemas/`) + `ogap-verify` conformance test CLI** so developers (and coding agents) can build and validate adapters in any language in minutes.
+  - Instead of maintaining heavy per-language SDKs by hand, `player-harness` ships **machine-readable JSON Schemas (`spec/schemas/`) + `ogap-verify` conformance test CLI** so developers (and coding agents) can build and validate adapters in any language in minutes.
 
 ## ADR-003: Verifiable Parity via Declarative `parity_declaration`
 - **Decision**:

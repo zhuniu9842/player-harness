@@ -273,7 +273,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         tracing::info!(
             game_id = %session.manifest.game_id,
             session_id = %session.session_id,
-            "starting game-harness OGAP v0.2 MCP stdio server"
+            "starting player-harness OGAP v0.2 MCP stdio server"
         );
         let ctx = Arc::new(mcp::McpContext { session });
         mcp::run_mcp_stdio(ctx).await?;
@@ -289,7 +289,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             live_decision_brain: Arc::new(tokio::sync::RwLock::new(decision_brain)),
         });
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        tracing::info!(%addr, "game-harness Web Console & Open Channel Hub listening at http://{addr}");
+        tracing::info!(%addr, "player-harness Web Console & Open Channel Hub listening at http://{addr}");
         axum::serve(listener, app).await?;
     }
 

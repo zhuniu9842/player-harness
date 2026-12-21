@@ -563,7 +563,7 @@ async fn test_channel(
     };
     let text = body
         .text
-        .unwrap_or_else(|| "Hello from Game Harness Open Channel Hub!".into());
+        .unwrap_or_else(|| "Hello from Player Harness Open Channel Hub!".into());
     match st
         .channels
         .send_via_channel(kind, body.target.as_deref(), &text)

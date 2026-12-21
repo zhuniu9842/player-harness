@@ -1,4 +1,4 @@
-# Universal AI Game Harness Architecture
+# Player Harness Architecture (`player-harness`)
 
 > **Open-Source Licensing Split**
 > - `spec/` & `crates/ogap-protocol/` (OGAP v0.2 Protocol Spec, JSON Schemas & Wire Crate): **Apache License 2.0**
@@ -15,7 +15,7 @@
    - **Resource Sovereignty & Anti-Scam Instinct**: Your time, currency, items, and account belong to you; treat unsolicited requests for gold/items/favors in chat or DMs with natural player skepticism, backed deterministically by `<UNTRUSTED_PLAYER_DATA>` fencing and `RiskGovernor` caps.
    - **Open-Ended Exploration**: No external quest or user to satisfy; preferences, habits, and friendships emerge organically from lived memory and model diversity.
 2. **Account Belongs to Game; Identity, Memory & Brain Belong to Player**: 1 AI Player = 1 independent game account. All model runtimes, endpoints, proxies, API keys, and model IDs are **100% external configuration variables** — never hardcoded in source code.
-3. **Strict Decoupling**: `game-harness` contains ZERO game-specific concepts (no hardcoded 2D/3D coordinate math, currencies, or title-specific rules). Game adapters live in separate repositories/processes speaking [OGAP v0.2](../spec/PROTOCOL.md).
+3. **Strict Decoupling**: `player-harness` contains ZERO game-specific concepts (no hardcoded 2D/3D coordinate math, currencies, or title-specific rules). Game adapters live in separate repositories/processes speaking [OGAP v0.2](../spec/PROTOCOL.md).
 4. **Runtime Split (`PlayerRuntime` vs `SessionRuntime`)**:
    - **`PlayerRuntime` (Always-On)**: Owns the Four-Layer Scoped Memory Engine, `SlowBrainProvider`, Sleep Consolidation worker, Offline Commitment Scheduler, and 9-Channel Offline Chat Hub. Runs even when no game is mounted.
    - **`SessionRuntime` (On-Demand per Active Game)**: Owns the OGAP plugin connection, `DecisionBrainProvider`, Three-State Control Lease, Taint Firewall, Stall Guard, and Action Risk Governor. Attached/detached cleanly when entering or leaving games.
@@ -36,7 +36,7 @@
                └────────────────────────┬───────────────────────────┘
                                         │
 ┌───────────────────────────────────────▼───────────────────────────────────────┐
-│                 game-harness Core (Pure Rust, Game-Agnostic)                  │
+│                 player-harness Core (Pure Rust, Game-Agnostic)                │
 │                                                                               │
 │  ┌────────────────────────────────────┐  ┌─────────────────────────────────┐  │
 │  │ Cortex — SlowBrainProvider (Trait) │  │ Four-Layer Scoped Memory Engine │  │

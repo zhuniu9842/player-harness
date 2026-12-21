@@ -2,7 +2,7 @@
 
 ## Split Open-Source Licensing
 
-`game-harness` intentionally separates its open wire protocol from its runtime implementation:
+`player-harness` intentionally separates its open wire protocol from its runtime implementation:
 
 | Scope | License | Purpose |
 | --- | --- | --- |
@@ -11,7 +11,7 @@
 
 ## Obtaining a Commercial License
 
-If you wish to embed, distribute, or operate the `game-harness` runtime (`crates/harness-*`, `crates/player-bridge`, `web/`) inside a closed-source commercial product or proprietary hosted service without AGPL-3.0 obligations, please open an issue or contact the repository maintainers via GitHub.
+If you wish to embed, distribute, or operate the `player-harness` runtime (`crates/harness-*`, `crates/player-bridge`, `web/`) inside a closed-source commercial product or proprietary hosted service without AGPL-3.0 obligations, please open an issue or contact the repository maintainers via GitHub.
 
 Note: Implementing an OGAP v0.2 game adapter using `spec/` or `crates/ogap-protocol/` **never** requires a commercial license.
 

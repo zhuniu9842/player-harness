@@ -1,6 +1,6 @@
-# Contributing to game-harness
+# Contributing to player-harness
 
-Thank you for your interest in contributing to **game-harness** and the **OGAP v0.2** ecosystem!
+Thank you for your interest in contributing to **player-harness** and the **OGAP v0.2** ecosystem!
 
 ## Licensing Note (Important)
 
@@ -12,7 +12,7 @@ By opening a pull request to AGPL-licensed directories, you agree to the Contrib
 
 ## Repository Rules (Zero Game-Specific Code)
 
-`game-harness` is strictly **game-agnostic** and **vendor-agnostic**:
+`player-harness` is strictly **game-agnostic** and **vendor-agnostic**:
 - Do **not** commit game-specific rules, copyrighted assets, private-server binaries/opcodes, or game-title adapters into this repository. Game adapters belong in separate repositories speaking [OGAP v0.2](spec/PROTOCOL.md).
 - Do **not** hardcode specific LLM vendors, proprietary model IDs, API keys, or personal proxy URLs in source code.
 
@@ -34,7 +34,7 @@ cd web && pnpm install && pnpm run build
 
 ## Building a Game Adapter?
 
-You do not need to modify `game-harness` to connect a new game:
+You do not need to modify `player-harness` to connect a new game:
 1. Read [spec/PROTOCOL.md](spec/PROTOCOL.md) and the JSON Schemas in [spec/schemas/](spec/schemas/).
 2. Implement an OGAP v0.2 WebSocket server in any language (Rust, C#, C++, TypeScript, Python, Lua, Go).
 3. Validate your adapter with:

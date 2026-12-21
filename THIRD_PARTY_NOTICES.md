@@ -1,12 +1,12 @@
 # Third-Party Open-Source Notices
 
-`game-harness` is built on top of excellent open-source projects. Every third-party dependency used by `game-harness` is permissively licensed (**MIT**, **Apache-2.0**, **ISC**, or **Public Domain**), ensuring full license compatibility with both the **Apache-2.0** protocol crate (`crates/ogap-protocol`) and the **AGPL-3.0-or-later / Commercial** runtime (`crates/harness-*`, `web/`).
+`player-harness` is built on top of excellent open-source projects. Every third-party dependency used by `player-harness` is permissively licensed (**MIT**, **Apache-2.0**, **ISC**, or **Public Domain**), ensuring full license compatibility with both the **Apache-2.0** protocol crate (`crates/ogap-protocol`) and the **AGPL-3.0-or-later / Commercial** runtime (`crates/harness-*`, `web/`).
 
 ---
 
 ## Web Console (`web/`)
 
-| Project | License | Role in `game-harness` | Upstream |
+| Project | License | Role in `player-harness` | Upstream |
 | --- | --- | --- | --- |
 | **@lobehub/ui** | MIT | Companion Console UI component system & theme tokens (`SideNav`, `AgentAvatar`, `Markdown`, `ActionIcon`, `Segmented`, `ToastHost`) | https://github.com/lobehub/lobe-ui |
 | **React / React DOM** | MIT | Web UI rendering framework | https://github.com/facebook/react |
@@ -19,7 +19,7 @@
 
 ## Rust Runtime & OGAP Protocol (`crates/`)
 
-| Crate / Project | License | Role in `game-harness` | Upstream |
+| Crate / Project | License | Role in `player-harness` | Upstream |
 | --- | --- | --- | --- |
 | **Tokio** | MIT | Async runtime, timers, subprocess & task orchestration | https://github.com/tokio-rs/tokio |
 | **Axum** | MIT | HTTP REST API, WebSocket observer stream, inbound webhook server | https://github.com/tokio-rs/axum |

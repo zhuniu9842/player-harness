@@ -2,7 +2,7 @@
 
 ## Security Architecture
 
-`game-harness` is designed around explicit defense-in-depth boundaries because autonomous AI players interact with untrusted in-game messages, external IM platforms, and local processes:
+`player-harness` is designed around explicit defense-in-depth boundaries because autonomous AI players interact with untrusted in-game messages, external IM platforms, and local processes:
 
 1. **Taint Separation & Provenance Fencing**:
    - All OGAP v0.2 observations separate `trusted_meta` from `untrusted_fields`.

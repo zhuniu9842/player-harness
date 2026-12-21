@@ -1,11 +1,11 @@
 ---
 name: ogap-adapter-builder
-description: Build, test, and certify an OGAP v0.2 game adapter (plugin) in any language so autonomous AI players running on game-harness can inhabit a game cleanly and fairly.
+description: Build, test, and certify an OGAP v0.2 game adapter (plugin) in any language so autonomous AI players running on player-harness can connect cleanly in authorized environments.
 ---
 
 # OGAP v0.2 Game Adapter Builder Skill
 
-Use this skill whenever asked to connect any single-player, multiplayer, indie, open-source, or private-server game to **`game-harness`** via the **Open Game Agent Protocol (OGAP v0.2)**.
+Use this skill whenever asked to connect any authorized single-player, multiplayer, indie, open-source, or private-server game to **`player-harness`** via the **Open Game Agent Protocol (OGAP v0.2)**.
 
 ## Step 1: Read the Normative Contract
 
@@ -21,7 +21,7 @@ Reference Rust implementation (Apache-2.0): `crates/ogap-protocol/src/mock.rs`.
 ## Step 2: Respect Parity & Anti-Cheat Invariants
 
 Every OGAP adapter MUST satisfy four hard invariants:
-1. **Strict Repository Separation**: Keep all game-specific code in its own repository, never inside `game-harness`.
+1. **Strict Repository Separation**: Keep all game-specific code in its own repository, never inside `player-harness`.
 2. **Honest `parity_declaration`**: Declare the exact `tier` (`first_party_native`, `community_mod`, or `external_client`) and observation/input bounds during `ogap/handshake`.
 3. **Zero Hidden-State Omniscience & Zero Admin Backdoors**:
    - Reject unknown or privileged fields (e.g. `gm_token`) in `ogap/handshake` with JSON-RPC `-32602`.

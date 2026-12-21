@@ -68,7 +68,7 @@ pub async fn handle_mcp_request(
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
                 "serverInfo": {
-                    "name": "game-harness",
+                    "name": "player-harness",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }

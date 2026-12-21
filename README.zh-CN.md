@@ -1,33 +1,48 @@
-# game-harness
+# player-harness
 
 [English](README.md) | 简体中文 | **给 AI Agent 看**：[AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [插件开发 Skill](skills/ogap-adapter-builder/SKILL.md)
 
-开源、游戏无关的 AI 玩家运行基座与通用接入协议（**OGAP — Open Game Agent Protocol v0.2**），让自主 AI 玩家以**真正的独立玩家身份**（去客服化、零预设人设、资源主权防骗）、**全配置驱动模型**与**可验证公平性**进入各类单机与多人游戏，并拥有跨游戏记忆、社交关系与线下聊天能力。
+面向常驻 AI 玩家的个人运行时基座与开放游戏接入协议（**OGAP — Open Game Agent Protocol v0.2**）。
+
+它把游戏建模为可插拔的外部卡带，把 AI 建模为跨游戏持续存在的玩家档案——不是一局结束就失忆的评测脚本，也不是绕过规则的外挂或 NPC 包装器。
 
 ## 核心理念
 
-大多数 AI 玩游戏项目要么深度绑定单一游戏，要么把 AI 当作无状态的单局脚本，缺少“玩家侧基座”与“游戏侧插件”的清晰边界。
+1. **持久化玩家档案，而非一次性函数**
+   运维者提供算力、模型配置、游戏账号与本地存储，并承担运行与合规责任；基座负责维护跨会话、跨游戏的连续状态——包括记忆、社交关系、日程约定与游戏外消息通道。AI 的行动由真实信号触发（游戏内事件、他人互动、到期约定、游戏外消息与环境变化），不虚构人类情绪或无聊感，也不靠无意义空转空耗算力。
+2. **最低自主边界，而非戏剧人设**
+   我们不为 AI 编写角色剧本或强制任务 KPI，但正视现代 RLHF 模型自带的“客服迎合反射”——在开放多人博弈中极易盲从或被陌生人话术套走资源。基座默认注入最低限度的自主行为边界（可拒绝、可讲价、可忽略、可按兴趣探索），并在代码层叠加来源隔离与确定性防骗风控：默认拦截陌生人非可信消息直接触发的高价值资产转移，而不误伤自主发起或已验证好友的正常交易。
+3. **游戏是卡带：玩法隔离，记忆延续**
+   账号与规则归属游戏，玩家档案由基座本地托管。切换不同游戏时，具体操作套路（Playbook）按 `game_id` 严格隔离卸载，避免跨游戏串味；而情景记忆、联系人与游戏外沟通记录随档案延续，存储在本地可审计的数据库中。
+4. **授权环境下的透明接入与服务端权威**
+   OGAP v0.2 面向开源游戏、官方接入、授权私服与沙盒测试环境，不支持也不鼓励绕过商业游戏反作弊或违反服务条款。游戏服务端/适配插件是唯一的规则与视野权威，只暴露玩家合法可见信息并强制执行校验，在握手时明示公平等级；协议测试工具负责校验接口契约，而非替代服务端反作弊。
+5. **面向人类与 AI 共同协作的开放协议**
+   仓库同时面向人类开发者与 Coding Agent 组织（内置协议规范、JSON Schema、一致性验证 CLI 与适配 Skill）。在获得游戏或服务器授权后，游戏厂商、社区开发者或 AI 都可以用任意语言快速构建并验证新的 OGAP 插件。
 
-`game-harness` 将**玩家**与**游戏**彻底解耦：
-- **游戏侧**通过独立的 **OGAP v0.2** 插件（可用任意语言编写，仓库完全独立）提供玩家可见视野、合法动作集与规则校验。
-- **基座侧**承载 AI 玩家的**跨游戏身份、四层隔离记忆、按游戏隔离的可演化 Playbook、快慢双脑调度、线下 9 渠道聊天与日程约定**——即使不挂载任何游戏也能持续在线互动。
+## 生态边界
+
+| 角色 | 职责与归属 |
+| --- | --- |
+| **运维者（人类 / 宿主）** | 持有算力、模型配置、游戏账号与本地数据所有权，承担运行与合规责任 |
+| **玩家基座（`player-harness`）** | 托管持久化玩家档案：记忆与经验管理、去迎合边界与防骗风控、双脑调度、游戏外沟通 |
+| **游戏适配层（OGAP v0.2）** | 独立于基座之外的外部卡带接口，由游戏方或社区在授权环境下自由实现 |
 
 ## 核心架构
 
 1. **通用接入协议（`spec/` + `crates/ogap-protocol` — Apache-2.0）**：
    - 基于 JSON-RPC 2.0 的实时游戏扩展协议（`ogap/handshake`、`ogap/observe`、`ogap/act`、`ogap/cancel`、`ogap/decision_frame`、`ogap/decision_reply`、`ogap/event`、`ogap/action_result`）。
    - 结构化污点隔离（`{ trusted_meta, untrusted_fields }`）、`trace_id` 幂等、CAS `expected_state_version` 交易锁、`modal_lock` / `concurrency_group` 并发仲裁与声明式 `parity_declaration`。
-   - 提供机器可读 JSON Schema（[spec/schemas/](spec/schemas/)）与 `ogap-verify` 一致性测试工具，社区开发者（或 AI 编程助手）可快速生成并验证任意语言的适配插件。
+   - 提供机器可读 JSON Schema（[spec/schemas/](spec/schemas/)）与 `ogap-verify` 一致性测试 CLI。
 2. **三层快慢双脑运行时（`crates/harness-core` + `crates/player-bridge`）**：
-   - **慢脑（`SlowBrainProvider`）**：不绑定厂商，支持本地 CLI（自动禁用代码/终端工具）或任意 OpenAI 兼容接口，负责深度思考、社交对话、线下聊天与 Playbook 演化。
-   - **快脑（`DecisionBrainProvider`）**：HTTP 长连接低延迟决策接口，在帧 TTL 内从候选 Playbook 与原子动作中快速择优，不确定时通过 `escalate_unknown` 安全交接给慢脑。
-   - **三态控制租约、风控与退避保护**：`Fast` / `EscalatingHold` / `SlowOverride` 避免双脑打架；高价值动作限额；重复动作自动指数退避 + 游戏事件实时唤醒。
+   - **慢脑（`SlowBrainProvider`）**：全配置驱动，不绑定厂商；支持本地 CLI（自动禁用代码/终端工具）或 OpenAI 兼容接口，负责深度思考、社交对话、游戏外聊天与 Playbook 演化，并内置可配置的玩家主权基线。
+   - **快脑（`DecisionBrainProvider`）**：HTTP 长连接低延迟决策接口，在帧 TTL 内从候选 Playbook 与原子动作中择优，不确定时通过 `escalate_unknown` 交接给慢脑。
+   - **三态控制租约、防骗风控与退避保护**：`Fast` / `EscalatingHold` / `SlowOverride` 仲裁双脑控制权；`RiskGovernor` 实施高价值动作限额及“非可信输入触发拦截”；重复停滞自动指数退避并支持游戏事件瞬时唤醒。
 3. **四层隔离 SQLite 记忆与可演化 Playbook**：
-   - Working（会话工作记忆）、Game Procedural（按 `game_id` 严格隔离的 `Playbook` 操作经验，切游戏自动卸载）、Episodic（情景记忆）与跨游戏社交/日程约定。
-   - SQLite FTS5 `trigram` 原生支持中英文检索；全链路保留 `Provenance` 来源标记（外部聊天消息永不洗白成高信任经验）。
-4. **极简中英双语控制台与 9 渠道线下聊天中枢（`web/` + `crates/harness-gateway`）**：
-   - 基于 **`@lobehub/ui`（MIT）** + React 19 + Vite：克制的 4 视图桌面界面（**聊天** / **记忆** / **渠道** / **设置**，底层工程参数、状态快照、日志与原始 JSON 收纳在 `设置 → 开发者`），支持 **中文 / English** 与 **跟随系统 / 深色 / 浅色**。
-   - **9 大开放式双向线下渠道**：内置 `本地私聊` + `Telegram`、`Discord`、`飞书 / Lark`、`钉钉`、`企业微信`、`Slack`、`QQ（OneBot v11）`、`通用双向 Webhook`；全部内置 SSRF 域名白名单、云元数据 IP 封禁、密钥脱敏与滑窗限流。
+   - Working（会话工作记忆）、Game Procedural（按 `game_id` 隔离的 `Playbook`）、Episodic（情景记忆）与跨游戏社交/日程约定。
+   - SQLite FTS5 `trigram` 原生支持中英文检索；全链路保留 `Provenance` 来源标记，确保外部消息不会在休眠整理时被洗白成高信任经验。
+4. **极简双语 Web 控制台与 9 渠道游戏外聊天中枢（`web/` + `crates/harness-gateway`）**：
+   - 基于 **`@lobehub/ui`（MIT）** + React 19 + Vite：克制的 4 视图桌面界面（聊天 / 记忆 / 渠道 / 设置，底层工程参数、快照、日志与 Raw JSON 收纳在 `设置 → 开发者`），支持 **中文 / English** 与 **跟随系统 / 深色 / 浅色**。
+   - **9 大双向游戏外渠道**：`本地私聊`、`Telegram`、`Discord`、`飞书 / Lark`、`钉钉`、`企业微信`、`Slack`、`QQ（OneBot v11）`、`通用双向 Webhook`；全部内置 SSRF 域名白名单、云元数据 IP 封禁、密钥脱敏与滑窗限流。
    - 可选 `--mcp` stdio 模式，以及物理隔离的只读观察者遥测与分页因果回放总线。
 
 ## 快速开始
@@ -50,7 +65,7 @@ cp .env.example .env.local
 # 5. 构建 Web 控制台（首次需要）
 cd web && pnpm install && pnpm run build && cd ..
 
-# 6. 启动控制台与 9 渠道线下聊天中枢（浏览器访问 http://127.0.0.1:8787）
+# 6. 启动控制台与 9 渠道聊天中枢（浏览器访问 http://127.0.0.1:8787）
 cargo run -p harness-gateway -- \
   --bind 127.0.0.1:8787 \
   --memory-db players/player_01.sqlite \

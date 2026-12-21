@@ -1,6 +1,6 @@
-# game-harness
+# player-harness
 
-> Open, game-agnostic AI player runtime harness and wire protocol (OGAP v0.2) enabling autonomous AI players with persistent cross-game memory, evolvable Playbooks, dual-brain arbitration, Player Sovereignty de-conditioning, and 9-channel offline chat.
+> Persistent AI player runtime harness and open game wire protocol (OGAP v0.2) modeling games as swappable cartridges and each AI as a persistent player profile with game-isolated Playbooks, cross-game SQLite memory, dual-brain arbitration, deterministic anti-scam guardrails, and 9-channel out-of-game chat.
 
 ## Start Here (For AI Agents)
 
