@@ -84,12 +84,10 @@ impl ParityGate {
                 }
                 st.last_chat = Some(now);
             }
-            PlayerAction::MoveTo { x, y } => {
-                if x.abs() > 100_000 || y.abs() > 100_000 {
-                    return Err(HarnessError::ParityRejected(
-                        "coordinates out of valid map bounds".into(),
-                    ));
-                }
+            PlayerAction::MoveTo { x, y } if x.abs() > 100_000 || y.abs() > 100_000 => {
+                return Err(HarnessError::ParityRejected(
+                    "coordinates out of valid map bounds".into(),
+                ));
             }
             _ => {}
         }

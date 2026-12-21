@@ -31,7 +31,7 @@
 | **thiserror** | MIT OR Apache-2.0 | Typed error definitions | https://github.com/dtolnay/thiserror |
 | **uuid** | MIT OR Apache-2.0 | Idempotent `trace_id` & `session_id` generation | https://github.com/uuid-rs/uuid |
 | **async-trait** | MIT OR Apache-2.0 | Async provider trait abstraction (`SlowBrainProvider`, `DecisionBrainProvider`, `OgapPlugin`) | https://github.com/dtolnay/async-trait |
-| **http**, **bytes**, **futures-util** | MIT OR Apache-2.0 | Core HTTP types, byte buffers, and async stream combinators | https://github.com/hyperium/http |
+| **http**, **futures-util** | MIT OR Apache-2.0 | Core HTTP types and async stream combinators | https://github.com/hyperium/http |
 
 ---
 
