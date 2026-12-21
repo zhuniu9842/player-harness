@@ -479,6 +479,7 @@ async fn test_brains(State(st): State<HttpState>) -> impl IntoResponse {
         untrusted_inputs: vec![],
         memory_excerpts: vec![],
         available_actions: vec![],
+        player_foundation: None,
     };
     let slow_res = match slow.deliberate(&slow_req).await {
         Ok(resp) => json!({

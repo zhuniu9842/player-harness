@@ -911,6 +911,7 @@ impl MultiChannelRouter {
             }],
             memory_excerpts: memories,
             available_actions: vec![],
+            player_foundation: None,
         };
 
         let resp = player.slow_brain.deliberate(&req).await?;

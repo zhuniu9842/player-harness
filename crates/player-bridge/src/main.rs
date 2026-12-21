@@ -112,6 +112,9 @@ struct PlayerBridgeConfig {
     risk_governor: RiskGovernorConfig,
     #[serde(default)]
     channels: Option<ChannelsConfig>,
+    /// Optional custom Player Sovereignty foundation rule (defaults to built-in `DEFAULT_PLAYER_FOUNDATION`).
+    #[serde(default)]
+    player_foundation: Option<String>,
 }
 
 fn default_tick_ms() -> u64 {
@@ -379,6 +382,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
+        let has_untrusted_input = !obs.untrusted_fields.is_empty();
         let req = SlowBrainRequest {
             player_id: cfg.player_id.clone(),
             game_id: Some(session.manifest.game_id.clone()),
@@ -395,6 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .map(|a| a.name.clone())
                 .collect(),
+            player_foundation: cfg.player_foundation.clone(),
         };
 
         let mut action_sig = String::new();
@@ -458,7 +463,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     action_sig.push(';');
                     let trace_id = format!("pb_{}", Uuid::new_v4().simple());
                     match session
-                        .execute_slow_action(trace_id, act.action_name.clone(), act.args, None)
+                        .execute_slow_action_with_context(
+                            trace_id,
+                            act.action_name.clone(),
+                            act.args,
+                            None,
+                            has_untrusted_input,
+                        )
                         .await
                     {
                         Ok(res) => tracing::info!(
@@ -616,6 +627,7 @@ async fn run_brain_self_test(
         untrusted_inputs: vec![],
         memory_excerpts: vec![],
         available_actions: vec!["move_to".into()],
+        player_foundation: None,
     };
     match slow.deliberate(&req).await {
         Ok(resp) => println!(

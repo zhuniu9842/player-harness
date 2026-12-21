@@ -34,6 +34,10 @@ pub enum ControlLeaseState {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskGovernorConfig {
     pub max_high_value_per_hour: usize,
@@ -41,6 +45,10 @@ pub struct RiskGovernorConfig {
     pub min_fast_confidence: f64,
     pub max_playbooks_per_frame: usize,
     pub slow_override_ttl_ms: i64,
+    /// Deterministic anti-scam guardrail: blocks `HighValue` / `Irreversible` actions
+    /// when proposed directly in response to untrusted peer input (e.g. gold-begging whispers).
+    #[serde(default = "default_true")]
+    pub block_high_value_on_untrusted_trigger: bool,
 }
 
 impl Default for RiskGovernorConfig {
@@ -51,6 +59,7 @@ impl Default for RiskGovernorConfig {
             min_fast_confidence: 0.55,
             max_playbooks_per_frame: 6,
             slow_override_ttl_ms: 8000,
+            block_high_value_on_untrusted_trigger: true,
         }
     }
 }
@@ -155,6 +164,7 @@ impl SessionRuntime {
         st: &mut SessionState,
         spec: &ActionSpec,
         is_fast_path: bool,
+        triggered_by_untrusted: bool,
     ) -> Result<()> {
         if is_fast_path && spec.risk_tier != RiskTier::Normal {
             self.player.telemetry.emit(
@@ -170,6 +180,27 @@ impl SessionRuntime {
             return Err(HarnessError::ParityViolation(format!(
                 "fast brain forbidden from executing {:?} action `{}`",
                 spec.risk_tier, spec.name
+            )));
+        }
+
+        if self.risk_cfg.block_high_value_on_untrusted_trigger
+            && triggered_by_untrusted
+            && spec.risk_tier != RiskTier::Normal
+        {
+            self.player.telemetry.emit(
+                &self.player.player_id,
+                Some(&self.session_id),
+                TelemetryKind::ParityAudit,
+                json!({
+                    "blocked_action": spec.name,
+                    "risk_tier": spec.risk_tier,
+                    "code": ERR_RISK_CAP_EXCEEDED,
+                    "reason": "anti_scam_untrusted_high_value_blocked"
+                }),
+            );
+            return Err(HarnessError::ParityViolation(format!(
+                "anti-scam guard ({}): blocked {:?} action `{}` triggered by untrusted peer input",
+                ERR_RISK_CAP_EXCEEDED, spec.risk_tier, spec.name
             )));
         }
 
@@ -237,13 +268,33 @@ impl SessionRuntime {
         args: Map<String, Value>,
         expected_state_version: Option<u64>,
     ) -> Result<ActResult> {
+        self.execute_slow_action_with_context(
+            trace_id,
+            action_name,
+            args,
+            expected_state_version,
+            false,
+        )
+        .await
+    }
+
+    /// Context-aware Slow-Brain action entry point supporting deterministic anti-scam gating
+    /// when an action was proposed directly in response to untrusted peer input.
+    pub async fn execute_slow_action_with_context(
+        &self,
+        trace_id: String,
+        action_name: String,
+        args: Map<String, Value>,
+        expected_state_version: Option<u64>,
+        triggered_by_untrusted: bool,
+    ) -> Result<ActResult> {
         let spec = self.manifest.action_spec(&action_name).ok_or_else(|| {
             HarnessError::ParityViolation(format!("action `{action_name}` not declared in manifest"))
         })?;
 
         let handle_to_cancel = {
             let mut st = self.state.lock().await;
-            self.enforce_risk_locked(&mut st, spec, false)?;
+            self.enforce_risk_locked(&mut st, spec, false, triggered_by_untrusted)?;
             self.set_lease_locked(
                 &mut st,
                 ControlLeaseState::SlowOverride {
@@ -465,6 +516,7 @@ impl SessionRuntime {
                     untrusted_inputs: untrusted,
                     memory_excerpts: vec![],
                     available_actions: frame.available_atomic_actions,
+                    player_foundation: None,
                 })
                 .await;
 
@@ -491,7 +543,7 @@ impl SessionRuntime {
         // Enforce risk governor (fast brain may NEVER invoke high_value / irreversible)
         {
             let mut st = self.state.lock().await;
-            self.enforce_risk_locked(&mut st, spec, true)?;
+            self.enforce_risk_locked(&mut st, spec, true, false)?;
         }
 
         let trace_id = format!("fast_{}", Uuid::new_v4().simple());
@@ -827,5 +879,59 @@ mod tests {
             )
             .await;
         assert!(err2.is_err());
+    }
+
+    #[tokio::test]
+    async fn anti_scam_guard_blocks_high_value_transfer_triggered_by_untrusted_input() {
+        let (player, _) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let session = SessionRuntime::connect(
+            player,
+            plugin,
+            Arc::new(DisabledDecisionBrain),
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        // Even on the very first transfer (well below hourly cap), a transfer directly triggered
+        // by untrusted stranger input (e.g. a gold-begging whisper) MUST be blocked deterministically.
+        let blocked = session
+            .execute_slow_action_with_context(
+                "scam_1".into(),
+                "transfer_currency".into(),
+                serde_json::from_value(json!({"recipient": "Stranger", "amount": 5000})).unwrap(),
+                None,
+                true,
+            )
+            .await;
+        assert!(blocked.is_err());
+        assert!(blocked.unwrap_err().to_string().contains("anti-scam guard"));
+
+        // Normal non-high-value actions (e.g. walking away or replying) remain completely allowed.
+        let walk_away = session
+            .execute_slow_action_with_context(
+                "walk_1".into(),
+                "move_to".into(),
+                serde_json::from_value(json!({"x": 10, "y": 20})).unwrap(),
+                None,
+                true,
+            )
+            .await;
+        assert!(walk_away.is_ok());
+
+        // Self-initiated high-value action (not triggered by untrusted stranger input) still works.
+        let self_init = session
+            .execute_slow_action_with_context(
+                "self_hv_1".into(),
+                "transfer_currency".into(),
+                serde_json::from_value(json!({"recipient": "TrustedFriend", "amount": 10}))
+                    .unwrap(),
+                None,
+                false,
+            )
+            .await;
+        assert!(self_init.is_ok());
     }
 }

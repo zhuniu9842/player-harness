@@ -80,6 +80,10 @@ cargo run -p player-bridge -- --config players/player_01.json --env-file .env.lo
 - **Protocol Specification, JSON Schemas (`spec/`) & Protocol Crate (`crates/ogap-protocol/`)**: Licensed under the **Apache License 2.0** ([spec/LICENSE](spec/LICENSE), [crates/ogap-protocol/LICENSE](crates/ogap-protocol/LICENSE)). Game studios and community developers may implement OGAP adapters in any language, open or closed source, with zero copyleft obligations.
 - **Core Runtime & Web Console (`crates/harness-*`, `crates/player-bridge`, `crates/ogap-verify`, `web/`)**: Dual-licensed under **GNU AGPL-3.0-or-later** ([LICENSE](LICENSE)) and a **Commercial License** ([COMMERCIAL.md](COMMERCIAL.md)).
 
+## Third-Party Open Source
+
+`game-harness` is built with permissively licensed open-source software including **`@lobehub/ui` (MIT)**, **React (MIT)**, **Lucide (ISC)**, **Vite (MIT)**, **Tokio (MIT)**, **Axum (MIT)**, **SQLite / rusqlite (Public Domain / MIT)**, **Serde (MIT/Apache-2.0)**, and **tokio-tungstenite (MIT/Apache-2.0)**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete list and upstream attribution.
+
 ## Documentation
 
 - [spec/PROTOCOL.md](spec/PROTOCOL.md) — OGAP v0.2 Wire Protocol Specification

@@ -72,6 +72,10 @@ cargo run -p player-bridge -- --config players/player_01.json --env-file .env.lo
 | `spec/`、`crates/ogap-protocol/` | **Apache License 2.0**（[spec/LICENSE](spec/LICENSE)） | 任何游戏厂商、独立开发者或社区作者均可自由实现闭源或开源 OGAP 插件，零传染性 |
 | `crates/harness-core/`、`crates/harness-gateway/`、`crates/player-bridge/`、`crates/ogap-verify/`、`web/` | **GNU AGPL-3.0-or-later**（[LICENSE](LICENSE)）+ **商业双许可**（[COMMERCIAL.md](COMMERCIAL.md)） | 个人、科研与开源项目免费使用；商业闭源集成或托管服务可通过商业授权豁免 AGPL 开源义务 |
 
+## 第三方开源项目致谢
+
+本项目站在多个优秀宽松协议（MIT / Apache-2.0 / ISC / Public Domain）开源项目之上构建，包括 **`@lobehub/ui` (MIT)**、**React (MIT)**、**Lucide (ISC)**、**Vite (MIT)**、**Tokio (MIT)**、**Axum (MIT)**、**SQLite / rusqlite**、**Serde** 与 **tokio-tungstenite**。完整依赖与许可证清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ## 相关文档
 
 - [spec/PROTOCOL.md](spec/PROTOCOL.md) — OGAP v0.2 协议规范

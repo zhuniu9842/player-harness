@@ -27,5 +27,6 @@
 
 - [config/player.example.json](config/player.example.json): Vendor-agnostic player runtime configuration template
 - [.env.example](.env.example): Environment variable template for models, proxies, and 9 external chat channels
-- [SECURITY.md](SECURITY.md): Security boundaries (taint fencing, SSRF allowlists, secret redaction, observer isolation)
+- [SECURITY.md](SECURITY.md): Security boundaries (taint fencing, anti-scam risk gate, SSRF allowlists, secret redaction, observer isolation)
 - [COMMERCIAL.md](COMMERCIAL.md): Split licensing (Apache-2.0 protocol vs. AGPL-3.0 + Commercial runtime)
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): Complete third-party open-source attribution & permissive license list
