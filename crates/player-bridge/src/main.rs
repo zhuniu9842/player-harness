@@ -15,13 +15,14 @@ use harness_core::ogap::{
     MockOgapPlugin, ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
 };
 use harness_core::{
-    CandidateKind, ChannelsConfig, CliSubprocessConfig, CliSubprocessSlowBrain,
-    DecisionBrainProvider, DecisionCandidate, DecisionQuery, DisabledDecisionBrain,
-    ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig, HttpDecisionsProvider,
-    InMemoryTelemetrySink, JsonlTelemetrySink, MemoryLayer, MemoryScope, MockSlowBrain,
-    MultiChannelRouter, OpenAiCompatConfig, OpenAiCompatSlowBrain, PlayerMemoryStore,
-    PlayerRuntime, Provenance, RiskGovernorConfig, SessionRuntime, SlowBrainProvider,
-    SlowBrainRequest, SlowBrainResponse, TelemetrySink, UntrustedSnippet,
+    CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliSubprocessConfig,
+    CliSubprocessSlowBrain, DecisionBrainProvider, DecisionCandidate, DecisionQuery,
+    DisabledDecisionBrain, ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig,
+    HttpDecisionsProvider, InMemoryTelemetrySink, JsonlTelemetrySink, MemoryLayer, MemoryScope,
+    MockSlowBrain, MultiChannelRouter, OpenAiCompatConfig, OpenAiCompatSlowBrain,
+    PlayerMemoryStore, PlayerRuntime, Provenance, RiskGovernorConfig, SessionControlCommand,
+    SessionRuntime, SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, TelemetrySink,
+    UntrustedSnippet,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -115,6 +116,13 @@ struct PlayerBridgeConfig {
     /// Optional custom Player Sovereignty foundation rule (defaults to built-in `DEFAULT_PLAYER_FOUNDATION`).
     #[serde(default)]
     player_foundation: Option<String>,
+    /// Operator-whitelisted game cartridges available for autonomous login (`mount`), logout (`unmount`),
+    /// and game switching (`switch`).
+    #[serde(default)]
+    cartridges: Vec<CartridgeEntry>,
+    /// Optional `game_id` from `cartridges` to mount immediately on startup.
+    #[serde(default)]
+    initial_game_id: Option<String>,
 }
 
 fn default_tick_ms() -> u64 {
@@ -202,6 +210,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let plugin_ws_override = arg_value(&args, "--plugin-ws");
     let proxy_override = arg_value(&args, "--proxy");
     let test_brains = args.iter().any(|a| a == "--test-brains");
+    let start_offline = args.iter().any(|a| a == "--start-offline");
     let max_ticks = arg_value(&args, "--max-ticks").and_then(|s| s.parse::<u64>().ok());
 
     load_env_file(Path::new(&env_file))?;
@@ -273,55 +282,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let secret = std::env::var(&cfg.auth.secret_env).unwrap_or_else(|_| "local_dev_secret".into());
-    let plugin_ws = plugin_ws_override.or(cfg.plugin_ws);
-    let plugin: Arc<dyn OgapPlugin> = match plugin_ws {
-        Some(url) => {
-            tracing::info!(%url, "connecting to external OGAP v0.2 plugin");
-            WsOgapPluginClient::connect(&url)
-                .await
-                .map_err(|e| format!("ws plugin connect failed: {} ({})", e.message, e.code))?
-        }
-        None => {
-            tracing::info!("no plugin_ws configured; using built-in MockOgapPlugin");
-            Arc::new(MockOgapPlugin::new())
+    let auth_template = PlayerAuth {
+        kind: cfg.auth.kind,
+        account_id: cfg.auth.account_id.clone(),
+        secret,
+    };
+
+    // Build operator-whitelisted CartridgeCatalog (backwards-compatible with single `plugin_ws`)
+    let mut cartridge_entries = cfg.cartridges.clone();
+    if let Some(ref ws_override) = plugin_ws_override {
+        cartridge_entries.insert(
+            0,
+            CartridgeEntry {
+                game_id: "cli_override".into(),
+                display_name: "CLI Override Game".into(),
+                plugin_ws: ws_override.clone(),
+                description: "Mounted via --plugin-ws".into(),
+                enabled: true,
+            },
+        );
+    } else if cartridge_entries.is_empty() {
+        let ws = cfg.plugin_ws.clone().unwrap_or_else(|| "mock".into());
+        cartridge_entries.push(CartridgeEntry {
+            game_id: if ws == "mock" {
+                "sandbox-mock-2d".into()
+            } else {
+                "default".into()
+            },
+            display_name: "Default Game".into(),
+            plugin_ws: ws,
+            description: "Configured default OGAP v0.2 cartridge".into(),
+            enabled: true,
+        });
+    }
+    let catalog = CartridgeCatalog::new(cartridge_entries);
+    let event_wakeup = Arc::new(tokio::sync::Notify::new());
+
+    let mut mounted: Option<MountedCartridge> = if start_offline {
+        tracing::info!(
+            player_id = %cfg.player_id,
+            cartridges = catalog.summary_for_brain().len(),
+            "starting in out-of-game standby; player may mount whitelisted cartridges autonomously"
+        );
+        None
+    } else {
+        let initial_entry = cfg
+            .initial_game_id
+            .as_deref()
+            .and_then(|gid| catalog.find_enabled(gid))
+            .or_else(|| catalog.entries.iter().find(|e| e.enabled))
+            .cloned();
+        match initial_entry {
+            Some(entry) => Some(
+                mount_cartridge_entry(
+                    &entry,
+                    player.clone(),
+                    decision_brain.clone(),
+                    auth_template.clone(),
+                    cfg.risk_governor.clone(),
+                    event_wakeup.clone(),
+                )
+                .await?,
+            ),
+            None => None,
         }
     };
 
-    let session = SessionRuntime::connect(
-        player.clone(),
-        plugin.clone(),
-        decision_brain,
-        PlayerAuth {
-            kind: cfg.auth.kind,
-            account_id: cfg.auth.account_id,
-            secret,
-        },
-        cfg.risk_governor,
-    )
-    .await?;
-
-    tracing::info!(
-        player_id = %cfg.player_id,
-        game_id = %session.manifest.game_id,
-        session_id = %session.session_id,
-        "autonomous player session online"
-    );
-
-    // Spawn notification pump for DecisionFrames, ActionResults & high-urgency event wakeups
-    let session_bg = session.clone();
-    let event_wakeup = Arc::new(tokio::sync::Notify::new());
-    let wakeup_bg = event_wakeup.clone();
-    let mut notif_rx = plugin.subscribe_notifications();
-    let notif_task = tokio::spawn(async move {
-        while let Ok(notif) = notif_rx.recv().await {
-            if notif.method == METHOD_EVENT {
-                wakeup_bg.notify_one();
-            }
-            handle_plugin_notification(&session_bg, notif).await;
-        }
-    });
-
-    // Main slow-brain autonomous deliberation & offline commitment loop (with generic stall guard & event wakeup)
+    // Main slow-brain autonomous deliberation, cartridge lifecycle & offline commitment loop
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
@@ -335,176 +362,252 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let _ = player.poll_due_commitments(Utc::now()).await;
 
-        let obs = plugin
-            .observe(ObserveParams {
-                session_id: session.session_id.clone(),
-                channel: None,
-            })
-            .await
-            .map_err(|e| format!("observe failed: {} ({})", e.message, e.code))?;
-
-        let memories = {
-            let mem = player.memory.lock().expect("memory lock");
-            let query_hint = obs
-                .untrusted_fields
-                .get("recent_chat")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.last())
-                .and_then(|v| v.get("text").or_else(|| v.get("sender")).and_then(Value::as_str))
-                .unwrap_or("");
-            let mut found = if query_hint.trim().is_empty() {
-                Vec::new()
-            } else {
-                mem.recall_memories_scoped(query_hint, Some(&session.manifest.game_id), 6)
-                    .unwrap_or_default()
-            };
-            if found.is_empty() {
-                found = mem.list_recent_memories(6).unwrap_or_default();
-            }
-            found
-        };
-
-        let mut trusted_ctx = json!({
-            "game_id": session.manifest.game_id,
-            "channel": obs.channel,
-            "state_version": obs.state_version,
-            "trusted_meta": obs.trusted_meta,
-        });
-        if repeat_count >= cfg.stall_guard.repeat_threshold
-            && let Some(obj) = trusted_ctx.as_object_mut()
-        {
-            obj.insert(
-                "repetition_notice".into(),
-                json!({
-                    "consecutive_identical_ticks": repeat_count,
-                    "note": "Recent actions produced the same observed state repeatedly."
-                }),
-            );
-        }
-
-        let has_untrusted_input = !obs.untrusted_fields.is_empty();
-        let req = SlowBrainRequest {
-            player_id: cfg.player_id.clone(),
-            game_id: Some(session.manifest.game_id.clone()),
-            trigger_reason: format!("autonomous_tick_{tick}"),
-            trusted_context: trusted_ctx,
-            untrusted_inputs: vec![UntrustedSnippet {
-                source: format!("observe:{}", obs.channel),
-                payload: Value::Object(obs.untrusted_fields),
-            }],
-            memory_excerpts: memories,
-            available_actions: session
-                .manifest
-                .actions
-                .iter()
-                .map(|a| a.name.clone())
-                .collect(),
-            player_foundation: cfg.player_foundation.clone(),
-        };
-
         let mut action_sig = String::new();
-        match slow_brain.deliberate(&req).await {
-            Ok(resp) => {
-                tracing::info!(
-                    tick,
-                    provider = %resp.provider_tag,
-                    thought = %resp.thought_summary,
-                    actions = resp.proposed_actions.len(),
-                    "slow-brain deliberation completed"
+        let mut pending_control: Option<SessionControlCommand> = None;
+
+        if let Some(ref current) = mounted {
+            let obs = current
+                .plugin
+                .observe(ObserveParams {
+                    session_id: current.session.session_id.clone(),
+                    channel: None,
+                })
+                .await
+                .map_err(|e| format!("observe failed: {} ({})", e.message, e.code))?;
+
+            let memories = {
+                let mem = player.memory.lock().expect("memory lock");
+                let query_hint = obs
+                    .untrusted_fields
+                    .get("recent_chat")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(|v| v.get("text").or_else(|| v.get("sender")).and_then(Value::as_str))
+                    .unwrap_or("");
+                let mut found = if query_hint.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    mem.recall_memories_scoped(query_hint, Some(&current.session.manifest.game_id), 6)
+                        .unwrap_or_default()
+                };
+                if found.is_empty() {
+                    found = mem.list_recent_memories(6).unwrap_or_default();
+                }
+                found
+            };
+
+            let mut trusted_ctx = json!({
+                "mode": "in_game",
+                "game_id": current.session.manifest.game_id,
+                "channel": obs.channel,
+                "state_version": obs.state_version,
+                "trusted_meta": obs.trusted_meta,
+                "available_cartridges": catalog.summary_for_brain(),
+                "lifecycle_hint": "You may set session_control to {\"op\":\"unmount\",\"reason\":\"...\"} to log out, or {\"op\":\"switch\",\"game_id\":\"...\",\"reason\":\"...\"} to switch to another available cartridge."
+            });
+            if repeat_count >= cfg.stall_guard.repeat_threshold
+                && let Some(obj) = trusted_ctx.as_object_mut()
+            {
+                obj.insert(
+                    "repetition_notice".into(),
+                    json!({
+                        "consecutive_identical_ticks": repeat_count,
+                        "note": "Recent actions produced the same observed state repeatedly."
+                    }),
                 );
-                if resp.active_stance.is_some() {
-                    session.set_active_stance(resp.active_stance.clone()).await;
+            }
+
+            let has_untrusted_input = !obs.untrusted_fields.is_empty();
+            let req = SlowBrainRequest {
+                player_id: cfg.player_id.clone(),
+                game_id: Some(current.session.manifest.game_id.clone()),
+                trigger_reason: format!("autonomous_tick_{tick}"),
+                trusted_context: trusted_ctx,
+                untrusted_inputs: vec![UntrustedSnippet {
+                    source: format!("observe:{}", obs.channel),
+                    payload: Value::Object(obs.untrusted_fields),
+                }],
+                memory_excerpts: memories,
+                available_actions: current
+                    .session
+                    .manifest
+                    .actions
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect(),
+                player_foundation: cfg.player_foundation.clone(),
+            };
+
+            match slow_brain.deliberate(&req).await {
+                Ok(resp) => {
+                    tracing::info!(
+                        tick,
+                        provider = %resp.provider_tag,
+                        thought = %resp.thought_summary,
+                        actions = resp.proposed_actions.len(),
+                        session_control = ?resp.session_control,
+                        "slow-brain deliberation completed"
+                    );
+                    if resp.active_stance.is_some() {
+                        current
+                            .session
+                            .set_active_stance(resp.active_stance.clone())
+                            .await;
+                    }
+                    persist_brain_outputs(&player, &current.session.manifest.game_id, &resp);
+                    for act in resp.proposed_actions {
+                        action_sig.push_str(&act.action_name);
+                        action_sig.push(';');
+                        let trace_id = format!("pb_{}", Uuid::new_v4().simple());
+                        match current
+                            .session
+                            .execute_slow_action_with_context(
+                                trace_id,
+                                act.action_name.clone(),
+                                act.args,
+                                None,
+                                has_untrusted_input,
+                            )
+                            .await
+                        {
+                            Ok(res) => tracing::info!(
+                                action = %act.action_name,
+                                handle = %res.action_handle,
+                                sv = res.state_version,
+                                "slow-brain action accepted"
+                            ),
+                            Err(e) => tracing::warn!(
+                                action = %act.action_name,
+                                error = %e,
+                                "slow-brain action rejected"
+                            ),
+                        }
+                    }
+                    pending_control = resp.session_control;
                 }
-                for mw in resp.memory_writes {
-                    let scope = if mw.scope == "game" {
-                        MemoryScope::Game(session.manifest.game_id.clone())
-                    } else {
-                        MemoryScope::Global
-                    };
-                    if let Ok(mem) = player.memory.lock() {
-                        let _ = mem.save_memory_scoped(
-                            scope,
-                            &session.manifest.game_id,
-                            MemoryLayer::Episodic,
-                            Provenance::SelfReflection,
-                            &mw.entities,
-                            &mw.content,
-                            0.6,
-                        );
-                    }
-                }
-                if let Ok(mem) = player.memory.lock() {
-                    for cw in resp.commitment_writes {
-                        let gid = if cw.game_id.trim().is_empty() {
-                            session.manifest.game_id.as_str()
-                        } else {
-                            cw.game_id.as_str()
-                        };
-                        let _ = mem.add_commitment(
-                            gid,
-                            &cw.with_who,
-                            &cw.summary,
-                            cw.due_at.as_deref(),
-                        );
-                    }
-                    for cu in resp.contact_updates {
-                        let gid = if cu.game_id.trim().is_empty() {
-                            session.manifest.game_id.as_str()
-                        } else {
-                            cu.game_id.as_str()
-                        };
-                        let _ = mem.upsert_contact(
-                            gid,
-                            &cu.in_game_name,
-                            cu.external_contact.as_deref(),
-                            &cu.notes,
-                        );
-                    }
-                }
-                for act in resp.proposed_actions {
-                    action_sig.push_str(&act.action_name);
-                    action_sig.push(';');
-                    let trace_id = format!("pb_{}", Uuid::new_v4().simple());
-                    match session
-                        .execute_slow_action_with_context(
-                            trace_id,
-                            act.action_name.clone(),
-                            act.args,
-                            None,
-                            has_untrusted_input,
-                        )
-                        .await
-                    {
-                        Ok(res) => tracing::info!(
-                            action = %act.action_name,
-                            handle = %res.action_handle,
-                            sv = res.state_version,
-                            "slow-brain action accepted"
-                        ),
-                        Err(e) => tracing::warn!(
-                            action = %act.action_name,
-                            error = %e,
-                            "slow-brain action rejected"
-                        ),
-                    }
+                Err(e) => {
+                    tracing::warn!(tick, error = %e, "slow-brain deliberation failed");
                 }
             }
-            Err(e) => {
-                tracing::warn!(tick, error = %e, "slow-brain deliberation failed");
+
+            let cur_sig = format!(
+                "{}|{}|{}",
+                obs.channel,
+                serde_json::to_string(&obs.trusted_meta).unwrap_or_default(),
+                action_sig
+            );
+            if cur_sig == last_loop_sig {
+                repeat_count = repeat_count.saturating_add(1);
+            } else {
+                last_loop_sig = cur_sig;
+                repeat_count = 0;
             }
+        } else {
+            // Out-of-game standby: check open commitments & whitelisted cartridges to decide whether to log in
+            let (memories, commitments) = {
+                let mem = player.memory.lock().expect("memory lock");
+                (
+                    mem.list_recent_memories(6).unwrap_or_default(),
+                    mem.list_open_commitments().unwrap_or_default(),
+                )
+            };
+            let req = SlowBrainRequest {
+                player_id: cfg.player_id.clone(),
+                game_id: None,
+                trigger_reason: format!("standby_tick_{tick}"),
+                trusted_context: json!({
+                    "mode": "out_of_game_standby",
+                    "now_utc": Utc::now().to_rfc3339(),
+                    "open_commitments": commitments,
+                    "available_cartridges": catalog.summary_for_brain(),
+                    "lifecycle_hint": "You are currently logged out of all games. Set session_control to {\"op\":\"mount\",\"game_id\":\"...\",\"reason\":\"...\"} if you want to log into an available cartridge, or leave it null to stay offline."
+                }),
+                untrusted_inputs: vec![],
+                memory_excerpts: memories,
+                available_actions: vec![],
+                player_foundation: cfg.player_foundation.clone(),
+            };
+            match slow_brain.deliberate(&req).await {
+                Ok(resp) => {
+                    tracing::info!(
+                        tick,
+                        provider = %resp.provider_tag,
+                        thought = %resp.thought_summary,
+                        session_control = ?resp.session_control,
+                        "standby deliberation completed"
+                    );
+                    persist_brain_outputs(&player, "global", &resp);
+                    pending_control = resp.session_control;
+                }
+                Err(e) => {
+                    tracing::warn!(tick, error = %e, "standby deliberation failed");
+                }
+            }
+            repeat_count = repeat_count.saturating_add(1);
         }
 
-        let cur_sig = format!(
-            "{}|{}|{}",
-            obs.channel,
-            serde_json::to_string(&obs.trusted_meta).unwrap_or_default(),
-            action_sig
-        );
-        if cur_sig == last_loop_sig {
-            repeat_count = repeat_count.saturating_add(1);
-        } else {
-            last_loop_sig = cur_sig;
-            repeat_count = 0;
+        // Execute operator-whitelisted session lifecycle commands (`mount` / `unmount` / `switch`)
+        if let Some(cmd) = pending_control {
+            match cmd {
+                SessionControlCommand::Unmount { reason } => {
+                    if let Some(m) = mounted.take() {
+                        let _ = m.session.graceful_disconnect(&reason).await;
+                        m.notif_task.abort();
+                        last_loop_sig.clear();
+                        repeat_count = 0;
+                        tracing::info!(game_id = %m.session.manifest.game_id, %reason, "player unmounted cartridge (logged out)");
+                    }
+                }
+                SessionControlCommand::Mount { game_id, reason }
+                | SessionControlCommand::Switch { game_id, reason } => {
+                    match catalog.find_enabled(&game_id).cloned() {
+                        Some(entry) => {
+                            let already_same = mounted
+                                .as_ref()
+                                .is_some_and(|m| m.session.manifest.game_id == entry.game_id);
+                            if !already_same {
+                                if let Some(prev) = mounted.take() {
+                                    let _ = prev
+                                        .session
+                                        .graceful_disconnect(&format!("switch_to:{game_id}:{reason}"))
+                                        .await;
+                                    prev.notif_task.abort();
+                                }
+                                match mount_cartridge_entry(
+                                    &entry,
+                                    player.clone(),
+                                    decision_brain.clone(),
+                                    auth_template.clone(),
+                                    cfg.risk_governor.clone(),
+                                    event_wakeup.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(next) => {
+                                        tracing::info!(
+                                            game_id = %next.session.manifest.game_id,
+                                            %reason,
+                                            "player mounted whitelisted cartridge"
+                                        );
+                                        mounted = Some(next);
+                                        last_loop_sig.clear();
+                                        repeat_count = 0;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(%game_id, error = %e, "failed to mount cartridge");
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            tracing::warn!(
+                                %game_id,
+                                "blocked cartridge mount/switch: game_id not in operator allowlist"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         if tick.is_multiple_of(10) {
@@ -515,7 +618,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        let sleep_ms = if repeat_count >= cfg.stall_guard.repeat_threshold {
+        let sleep_ms = if mounted.is_none() {
+            cfg.stall_guard.max_backoff_ms.max(cfg.tick_interval_ms)
+        } else if repeat_count >= cfg.stall_guard.repeat_threshold {
             let shift = (repeat_count - cfg.stall_guard.repeat_threshold).min(5);
             cfg.tick_interval_ms
                 .saturating_mul(1u64 << shift)
@@ -527,7 +632,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(
                 repeat_count,
                 sleep_ms,
-                "stall guard backoff active; will wake immediately on incoming game event"
+                mounted = mounted.is_some(),
+                "backoff/standby sleep active; will wake immediately on incoming game event"
             );
         }
         tokio::select! {
@@ -539,8 +645,103 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    notif_task.abort();
+    if let Some(m) = mounted {
+        let _ = m.session.graceful_disconnect("process_exit").await;
+        m.notif_task.abort();
+    }
     Ok(())
+}
+
+struct MountedCartridge {
+    plugin: Arc<dyn OgapPlugin>,
+    session: Arc<SessionRuntime>,
+    notif_task: tokio::task::JoinHandle<()>,
+}
+
+async fn mount_cartridge_entry(
+    entry: &CartridgeEntry,
+    player: Arc<PlayerRuntime>,
+    decision_brain: Arc<dyn DecisionBrainProvider>,
+    auth: PlayerAuth,
+    risk_cfg: RiskGovernorConfig,
+    event_wakeup: Arc<tokio::sync::Notify>,
+) -> Result<MountedCartridge, Box<dyn std::error::Error>> {
+    let plugin: Arc<dyn OgapPlugin> = if entry.plugin_ws.eq_ignore_ascii_case("mock") {
+        tracing::info!(game_id = %entry.game_id, "mounting built-in MockOgapPlugin cartridge");
+        Arc::new(MockOgapPlugin::new())
+    } else {
+        tracing::info!(game_id = %entry.game_id, url = %entry.plugin_ws, "mounting external OGAP v0.2 cartridge");
+        WsOgapPluginClient::connect(&entry.plugin_ws)
+            .await
+            .map_err(|e| format!("ws plugin connect failed: {} ({})", e.message, e.code))?
+    };
+
+    let session = SessionRuntime::connect(player, plugin.clone(), decision_brain, auth, risk_cfg).await?;
+    tracing::info!(
+        player_id = %session.player.player_id,
+        game_id = %session.manifest.game_id,
+        session_id = %session.session_id,
+        "autonomous player session online"
+    );
+
+    let session_bg = session.clone();
+    let mut notif_rx = plugin.subscribe_notifications();
+    let notif_task = tokio::spawn(async move {
+        while let Ok(notif) = notif_rx.recv().await {
+            if notif.method == METHOD_EVENT {
+                event_wakeup.notify_one();
+            }
+            handle_plugin_notification(&session_bg, notif).await;
+        }
+    });
+
+    Ok(MountedCartridge {
+        plugin,
+        session,
+        notif_task,
+    })
+}
+
+fn persist_brain_outputs(player: &PlayerRuntime, default_game: &str, resp: &SlowBrainResponse) {
+    if let Ok(mem) = player.memory.lock() {
+        for mw in &resp.memory_writes {
+            let scope = if mw.scope == "game" {
+                MemoryScope::Game(default_game.to_string())
+            } else {
+                MemoryScope::Global
+            };
+            let _ = mem.save_memory_scoped(
+                scope,
+                default_game,
+                MemoryLayer::Episodic,
+                Provenance::SelfReflection,
+                &mw.entities,
+                &mw.content,
+                0.6,
+            );
+        }
+        for cw in &resp.commitment_writes {
+            let gid = if cw.game_id.trim().is_empty() {
+                default_game
+            } else {
+                cw.game_id.as_str()
+            };
+            let _ = mem.add_commitment(gid, &cw.with_who, &cw.summary, cw.due_at.as_deref());
+        }
+        for cu in &resp.contact_updates {
+            let gid = if cu.game_id.trim().is_empty() {
+                default_game
+            } else {
+                cu.game_id.as_str()
+            };
+            let _ = mem.upsert_contact(
+                gid,
+                &cu.in_game_name,
+                cu.external_contact.as_deref(),
+                &cu.notes,
+            );
+        }
+    }
 }
 
 async fn handle_plugin_notification(session: &Arc<SessionRuntime>, notif: JsonRpcNotification) {

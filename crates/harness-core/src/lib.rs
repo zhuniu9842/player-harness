@@ -11,13 +11,13 @@ pub mod telemetry;
 
 pub use adapter::{GameAdapter, PlayerSession};
 pub use brain::{
-    CandidateKind, CliSubprocessConfig, CliSubprocessSlowBrain, DecisionAnswer,
-    DecisionBrainProvider, DecisionCandidate, DecisionQuery, DisabledDecisionBrain,
-    ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig, HttpDecisionsProvider,
-    HttpJsonTransport, KeepAliveHttpTransport, MockSlowBrain, OpenAiCompatConfig,
-    OpenAiCompatSlowBrain, ProposedAction, ProposedCommitmentWrite, ProposedContactUpdate,
-    ProposedMemoryWrite, RuleMockDecisionBrain, SlowBrainProvider, SlowBrainRequest,
-    SlowBrainResponse, SystemCurlTransport, UntrustedSnippet,
+    CandidateKind, CliSubprocessConfig, CliSubprocessSlowBrain, DEFAULT_PLAYER_FOUNDATION,
+    DecisionAnswer, DecisionBrainProvider, DecisionCandidate, DecisionQuery,
+    DisabledDecisionBrain, ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig,
+    HttpDecisionsProvider, HttpJsonTransport, KeepAliveHttpTransport, MockSlowBrain,
+    OpenAiCompatConfig, OpenAiCompatSlowBrain, ProposedAction, ProposedCommitmentWrite,
+    ProposedContactUpdate, ProposedMemoryWrite, RuleMockDecisionBrain, SessionControlCommand,
+    SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, SystemCurlTransport, UntrustedSnippet,
 };
 pub use channels::{
     ChannelEntryConfig, ChannelKind, ChannelsConfig, InboundChatMessage, InboundParseResult,
@@ -39,7 +39,8 @@ pub use runtime::{
     WebhookChannelConfig, WebhookContactChannel, redact_secrets,
 };
 pub use session::{
-    ControlLeaseState, DecisionHandlingOutcome, RiskGovernorConfig, SessionRuntime,
+    CartridgeCatalog, CartridgeEntry, ControlLeaseState, DecisionHandlingOutcome,
+    RiskGovernorConfig, SessionRuntime,
 };
 pub use telemetry::{
     InMemoryTelemetrySink, JsonlTelemetrySink, TelemetryKind, TelemetryRecord, TelemetrySink,

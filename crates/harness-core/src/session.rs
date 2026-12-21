@@ -38,6 +38,54 @@ fn default_true() -> bool {
     true
 }
 
+/// Operator-whitelisted game cartridge definition for autonomous login (`mount`), logout (`unmount`),
+/// and game switching (`switch`). The AI player may NEVER connect to an unlisted endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CartridgeEntry {
+    pub game_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    /// WebSocket URL for an external OGAP v0.2 plugin, or `"mock"` for the built-in sandbox mock plugin.
+    pub plugin_ws: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Strict operator-owned allowlist of playable game cartridges.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CartridgeCatalog {
+    #[serde(default)]
+    pub entries: Vec<CartridgeEntry>,
+}
+
+impl CartridgeCatalog {
+    pub fn new(entries: Vec<CartridgeEntry>) -> Self {
+        Self { entries }
+    }
+
+    pub fn find_enabled(&self, game_id: &str) -> Option<&CartridgeEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.enabled && e.game_id == game_id)
+    }
+
+    pub fn summary_for_brain(&self) -> Vec<Value> {
+        self.entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| {
+                json!({
+                    "game_id": e.game_id,
+                    "display_name": if e.display_name.is_empty() { &e.game_id } else { &e.display_name },
+                    "description": e.description,
+                })
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskGovernorConfig {
     pub max_high_value_per_hour: usize,
@@ -162,6 +210,37 @@ impl SessionRuntime {
 
     pub async fn active_stance(&self) -> Option<String> {
         self.state.lock().await.active_stance.clone()
+    }
+
+    /// Gracefully logs out / unmounts the active game cartridge: cancels any in-flight fast-brain
+    /// handles, records observer telemetry, and runs Sleep Consolidation for the ending session.
+    pub async fn graceful_disconnect(&self, reason: &str) -> Result<usize> {
+        let handles_to_cancel: Vec<String> = {
+            let mut st = self.state.lock().await;
+            st.active_stance = None;
+            st.active_fast_handles.drain().map(|(_, h)| h).collect()
+        };
+        for h in handles_to_cancel {
+            let _ = self
+                .plugin
+                .cancel(CancelParams {
+                    session_id: self.session_id.clone(),
+                    action_handle: h,
+                    reason: format!("unmount:{reason}"),
+                })
+                .await;
+        }
+        self.player.telemetry.emit(
+            &self.player.player_id,
+            Some(&self.session_id),
+            TelemetryKind::Event,
+            json!({
+                "kind": "session_unmounted",
+                "game_id": self.manifest.game_id,
+                "reason": reason,
+            }),
+        );
+        self.player.run_sleep_consolidation(20).map(|v| v.len())
     }
 
     fn set_lease_locked(&self, st: &mut SessionState, next: ControlLeaseState, reason: &str) {
@@ -1040,5 +1119,48 @@ mod tests {
             session.active_stance().await.as_deref(),
             Some("Save MP for boss phase 2")
         );
+    }
+
+    #[tokio::test]
+    async fn cartridge_catalog_enforces_operator_allowlist_and_graceful_disconnect() {
+        let catalog = CartridgeCatalog::new(vec![
+            CartridgeEntry {
+                game_id: "sandbox_a".into(),
+                display_name: "Sandbox A".into(),
+                plugin_ws: "mock".into(),
+                description: "Local sandbox".into(),
+                enabled: true,
+            },
+            CartridgeEntry {
+                game_id: "disabled_game".into(),
+                display_name: "Disabled".into(),
+                plugin_ws: "ws://127.0.0.1:9999".into(),
+                description: "".into(),
+                enabled: false,
+            },
+        ]);
+        assert!(catalog.find_enabled("sandbox_a").is_some());
+        assert!(catalog.find_enabled("disabled_game").is_none());
+        assert!(catalog.find_enabled("unauthorized_game").is_none());
+        assert_eq!(catalog.summary_for_brain().len(), 1);
+
+        let (player, sink) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let session = SessionRuntime::connect(
+            player,
+            plugin,
+            Arc::new(DisabledDecisionBrain),
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+        session.set_active_stance(Some("testing".into())).await;
+        let _ = session.graceful_disconnect("done playing").await.unwrap();
+        assert!(session.active_stance().await.is_none());
+        let records = sink.snapshot();
+        assert!(records.iter().any(|r| {
+            r.kind == TelemetryKind::Event && r.payload["kind"] == "session_unmounted"
+        }));
     }
 }

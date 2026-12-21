@@ -10,6 +10,15 @@
   "memory_db": "players/player_01.sqlite",
   "telemetry_log": "players/player_01.telemetry.jsonl",
   "tick_interval_ms": 6000,
+  "cartridges": [
+    {
+      "game_id": "sandbox-mock-2d",
+      "display_name": "Built-in 2D Sandbox",
+      "plugin_ws": "mock",
+      "description": "Local zero-dependency OGAP v0.2 test sandbox",
+      "enabled": true
+    }
+  ],
   "slow_brain": {
     "kind": "cli_subprocess",
     "command": "YOUR_CLI_RUNNER",

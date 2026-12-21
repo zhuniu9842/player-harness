@@ -898,7 +898,7 @@ impl MultiChannelRouter {
                 "active_game_id": active_game_id,
                 "now_utc": Utc::now().to_rfc3339(),
                 "open_commitments": open_commitments,
-                "instruction": "Reply naturally in chat_reply as an independent fellow player/friend matching their language. You are not an assistant — you may agree, decline, joke, or push back freely, and never promise gold, items, or favors you do not genuinely want to give. If a future meetup/promise is mutually agreed, record it in commitment_writes (ISO-8601 due_at if mentioned). If you learn friend details worth remembering, record them in contact_updates or memory_writes."
+                "instruction": "Reply naturally in chat_reply as an independent fellow player/friend matching their language. You are not an assistant — you may agree, decline, joke, push back, or set chat_reply to null to intentionally stay silent / ignore them. Never promise gold, items, or favors you do not genuinely want to give. If a future meetup/promise is mutually agreed, record it in commitment_writes (ISO-8601 due_at if mentioned). If you learn friend or toxic-player details worth remembering, record them in contact_updates or memory_writes."
             }),
             untrusted_inputs: vec![UntrustedSnippet {
                 source: format!("offline_chat:{ch_str}:{}", inbound.peer_name),
@@ -915,17 +915,13 @@ impl MultiChannelRouter {
         };
 
         let resp = player.slow_brain.deliberate(&req).await?;
+        // Never leak internal `thought_summary` as an outbound chat reply: if `chat_reply` is
+        // None or blank, the player intentionally chose silence (read & ignore).
         let reply_text = resp
             .chat_reply
             .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                if resp.thought_summary.trim().is_empty() {
-                    "...".into()
-                } else {
-                    resp.thought_summary.clone()
-                }
-            });
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let mut commitments_created = 0usize;
         let mut memories_saved = 0usize;
@@ -990,17 +986,47 @@ impl MultiChannelRouter {
                     contacts_updated += 1;
                 }
             }
-            mem.append_chat_message(
-                ch_str,
-                &inbound.peer_id,
-                &player.player_id,
-                "outbound",
-                &reply_text,
-                Some(&resp.thought_summary),
-                Provenance::SelfReflection,
-            )?
+            match reply_text.as_deref() {
+                Some(text) => Some(mem.append_chat_message(
+                    ch_str,
+                    &inbound.peer_id,
+                    &player.player_id,
+                    "outbound",
+                    text,
+                    Some(&resp.thought_summary),
+                    Provenance::SelfReflection,
+                )?),
+                None => None,
+            }
         };
 
+        let Some(outbound_msg) = stored_out else {
+            player.telemetry.emit(
+                &player.player_id,
+                None,
+                TelemetryKind::Event,
+                json!({
+                    "kind": "offline_chat_ignored",
+                    "channel": ch_str,
+                    "peer_name": inbound.peer_name,
+                    "thought_summary": resp.thought_summary,
+                    "commitments_created": commitments_created,
+                    "memories_saved": memories_saved,
+                    "contacts_updated": contacts_updated,
+                }),
+            );
+            return Ok(OfflineChatExchange {
+                inbound: stored_in,
+                outbound: None,
+                commitments_created,
+                memories_saved,
+                contacts_updated,
+                external_delivered: false,
+                delivery_note: Some("player chose silence (ignored message)".into()),
+            });
+        };
+
+        let reply_ref = reply_text.as_deref().unwrap_or_default();
         let (external_delivered, delivery_note) = if inbound.channel == ChannelKind::WebDm {
             (true, Some("delivered to Web Console DM".into()))
         } else {
@@ -1008,7 +1034,7 @@ impl MultiChannelRouter {
                 .send_via_channel(
                     inbound.channel,
                     inbound.reply_target.as_deref(),
-                    &reply_text,
+                    reply_ref,
                 )
                 .await
             {
@@ -1025,7 +1051,7 @@ impl MultiChannelRouter {
                 "kind": "offline_chat_outbound",
                 "channel": ch_str,
                 "peer_name": inbound.peer_name,
-                "message_id": stored_out.id,
+                "message_id": outbound_msg.id,
                 "commitments_created": commitments_created,
                 "memories_saved": memories_saved,
                 "external_delivered": external_delivered,
@@ -1034,7 +1060,7 @@ impl MultiChannelRouter {
 
         Ok(OfflineChatExchange {
             inbound: stored_in,
-            outbound: Some(stored_out),
+            outbound: Some(outbound_msg),
             commitments_created,
             memories_saved,
             contacts_updated,
@@ -1211,5 +1237,75 @@ mod tests {
         assert_eq!(transport.calls.lock().unwrap().len(), 1);
         assert_eq!(mem.lock().unwrap().list_chat_messages(Some("telegram"), 10).unwrap().len(), 2);
         assert_eq!(mem.lock().unwrap().list_open_commitments().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn player_can_choose_silence_without_leaking_thought_summary() {
+        let transport = Arc::new(RecordingTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut cfg = ChannelsConfig::default();
+        for ch in &mut cfg.channels {
+            if ch.kind == ChannelKind::Telegram {
+                ch.enabled = true;
+                ch.token_env = String::new();
+                ch.endpoint_url = "https://api.telegram.org/botTEST/sendMessage".into();
+                ch.default_target = "99".into();
+            }
+        }
+        let router = MultiChannelRouter::with_transport(cfg, transport.clone());
+        let mem = Arc::new(std::sync::Mutex::new(
+            PlayerMemoryStore::open_in_memory().unwrap(),
+        ));
+        let brain = Arc::new(MockSlowBrain {
+            fixed_response: SlowBrainResponse {
+                thought_summary: "PRIVATE_THOUGHT_MUST_NOT_LEAK".into(),
+                chat_reply: None,
+                contact_updates: vec![crate::ProposedContactUpdate {
+                    game_id: "global".into(),
+                    in_game_name: "ToxicTroll".into(),
+                    external_contact: None,
+                    notes: "Repeatedly flaming; ignored".into(),
+                }],
+                provider_tag: "mock".into(),
+                ..Default::default()
+            },
+            fail_always: false,
+        });
+        let rt = PlayerRuntime::new(
+            "ai_player_01",
+            mem.clone(),
+            brain,
+            InMemoryTelemetrySink::new(),
+            router.clone(),
+        );
+
+        let ex = router
+            .handle_inbound(
+                &rt,
+                None,
+                InboundChatMessage {
+                    channel: ChannelKind::Telegram,
+                    peer_id: "99".into(),
+                    peer_name: "ToxicTroll".into(),
+                    text: "spam flame".into(),
+                    reply_target: Some("99".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(ex.outbound.is_none());
+        assert!(!ex.external_delivered);
+        assert_eq!(ex.contacts_updated, 1);
+        assert_eq!(transport.calls.lock().unwrap().len(), 0);
+        // Only the inbound message is stored; private thought was never sent as an outbound chat row
+        let msgs = mem
+            .lock()
+            .unwrap()
+            .list_chat_messages(Some("telegram"), 10)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].direction, "inbound");
     }
 }
