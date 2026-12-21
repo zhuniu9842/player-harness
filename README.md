@@ -34,8 +34,18 @@ It models games as swappable external cartridges and each AI as a persistent pla
    - Structural `{ trusted_meta, untrusted_fields }` taint separation, `trace_id` idempotency, CAS `expected_state_version`, `modal_lock` & `concurrency_group` arbitration, and declarative `parity_declaration`.
    - Machine-readable JSON Schemas ([spec/schemas/](spec/schemas/)) + `ogap-verify` conformance verifier CLI.
 2. **Three-Tier Dual-Brain Runtime (`crates/harness-core` + `crates/player-bridge`)**:
-   - **Slow Brain (`SlowBrainProvider`)**: Vendor-agnostic CLI runner (with coding/shell tools disabled) or OpenAI-compatible HTTP endpoint for deliberation, social memory, out-of-game chat, and Playbook evolution, with a configurable Player Sovereignty baseline.
-   - **Fast Brain (`DecisionBrainProvider`)**: Keep-alive HTTP decisions client evaluating bounded Playbooks & atomic actions within frame TTL, with explicit `escalate_unknown` handoff.
+   - **Slow Brain (`SlowBrainProvider` — General Reasoning LLM)**: Any general-purpose LLM via local CLI runner (with coding/shell tools disabled) or OpenAI-compatible HTTP API (e.g., Gemini, Claude, GPT, DeepSeek, GLM). Operates at multi-second cadence for social chat, scam detection, cross-game memory consolidation, and evolving per-game `Playbook` cards.
+   - **Fast Brain (`DecisionBrainProvider` — Lightweight Decision Model)**: Any low-latency choice/policy endpoint (e.g., typed-choice Decisions REST API, small policy model, or `disabled` when not needed). Evaluates bounded `Playbook` cards + legal atomic actions within frame TTL and selects `escalate_unknown` whenever uncertain.
+   - **Spinal Executor (Game Plugin Side, `<20ms`)**: Deterministic step execution, stale-frame dropping, and `ogap/cancel` preemption stay inside the game plugin with zero network round-trips.
+   - **Asymmetric Visibility & Memory Projection** (prevents Fast-Brain overload and blind spots):
+
+| Dimension | Slow Brain (General LLM) | Fast Brain (Decision Model) |
+| --- | --- | --- |
+| **World Perception** | Full `trusted_meta` + fenced `<UNTRUSTED_PLAYER_DATA>` chat/social feeds | Only `context_id`, `state_version`, and structured `trusted_preconditions` (**zero untrusted chat text**) |
+| **Long-Term Memory** | Dynamic recall of episodic memories, contacts, commitments, and chat history | Never fed raw chat logs or long memory dumps |
+| **Slow → Fast Bridge** | Writes/updates `Playbook` cards and emits an optional 1-line `active_stance` (≤120 chars) | Sees only Top-K `Playbook` cards for the current `(game_id, context_id)` + `active_stance` + legal atomic actions |
+| **Blind-Spot Safety** | Full deliberation & memory recall | Explicit `escalate_unknown` + `min_fast_confidence` auto-escalation (with memory recall); `RiskGovernor` hard-blocks Fast Brain from any `HighValue`/`Irreversible` action |
+
    - **Three-State Control Lease, Anti-Scam Risk Governor & Stall Guard**: Arbitrates `Fast` / `EscalatingHold` / `SlowOverride` leases, enforces hourly/session high-value caps and deterministic blocking of untrusted-triggered transfers, and backs off automatically on stalled loops with instant event wakeup.
 3. **Four-Layer Scoped SQLite Memory & Evolvable Playbooks**:
    - Working (session), Game-Scoped Procedural (`Playbook`, auto-isolated by `game_id`), Episodic, and Cross-Game Social / Commitments.

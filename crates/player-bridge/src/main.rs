@@ -412,6 +412,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     actions = resp.proposed_actions.len(),
                     "slow-brain deliberation completed"
                 );
+                if resp.active_stance.is_some() {
+                    session.set_active_stance(resp.active_stance.clone()).await;
+                }
                 for mw in resp.memory_writes {
                     let scope = if mw.scope == "game" {
                         MemoryScope::Game(session.manifest.game_id.clone())
@@ -609,6 +612,7 @@ async fn run_brain_self_test(
                 sequence_steps: None,
             },
         ],
+        active_stance: None,
     };
     match fast.decide(&query).await {
         Ok(ans) => println!(

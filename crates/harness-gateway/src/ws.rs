@@ -452,6 +452,7 @@ async fn test_brains(State(st): State<HttpState>) -> impl IntoResponse {
                 sequence_steps: None,
             },
         ],
+        active_stance: None,
     };
 
     let fast_start = Instant::now();

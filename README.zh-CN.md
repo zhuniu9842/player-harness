@@ -34,8 +34,18 @@
    - 结构化污点隔离（`{ trusted_meta, untrusted_fields }`）、`trace_id` 幂等、CAS `expected_state_version` 交易锁、`modal_lock` / `concurrency_group` 并发仲裁与声明式 `parity_declaration`。
    - 提供机器可读 JSON Schema（[spec/schemas/](spec/schemas/)）与 `ogap-verify` 一致性测试 CLI。
 2. **三层快慢双脑运行时（`crates/harness-core` + `crates/player-bridge`）**：
-   - **慢脑（`SlowBrainProvider`）**：全配置驱动，不绑定厂商；支持本地 CLI（自动禁用代码/终端工具）或 OpenAI 兼容接口，负责深度思考、社交对话、游戏外聊天与 Playbook 演化，并内置可配置的玩家主权基线。
-   - **快脑（`DecisionBrainProvider`）**：HTTP 长连接低延迟决策接口，在帧 TTL 内从候选 Playbook 与原子动作中择优，不确定时通过 `escalate_unknown` 交接给慢脑。
+   - **慢脑（`SlowBrainProvider` — 通用推理 LLM）**：支持任意通用大模型（通过本地 CLI Runner 自动禁用代码/终端工具，或通过 OpenAI 兼容接口接入，如 Gemini / Claude / GPT / DeepSeek / GLM 等），秒级思考；负责社交聊天、识破骗局、跨游戏记忆整理以及总结/演化 `Playbook`。
+   - **快脑（`DecisionBrainProvider` — 轻量决策模型）**：支持任意低延迟多选/策略接口（如 typed-choice Decisions REST API、轻量策略模型，或按需设为 `disabled` 关闭），百毫秒级在有限候选项中择优，拿不准时选 `escalate_unknown` 交回慢脑。
+   - **脊髓执行器（游戏插件本地，`<20ms`）**：连招逐帧执行、过期帧丢弃与 `ogap/cancel` 即时打断全部留在插件本地完成，不走网络。
+   - **快慢脑非对称视野与记忆投影**（同源 SQLite，但刻意看不同颗粒度——防信息过载，也防缺信息乱操作）：
+
+| 维度 | 慢脑（通用 LLM）能看到 | 快脑（决策模型）能看到 |
+| --- | --- | --- |
+| **世界视野** | 完整 `trusted_meta` + 隔离在 `<UNTRUSTED_PLAYER_DATA>` 里的聊天/私聊文本 | 仅 `context_id`、`state_version` 与结构化 `trusted_preconditions`（**不喂他人聊天文本**） |
+| **长期记忆** | 动态检索情景记忆、好友档案、日程约定与近期对话 | 不直接读长篇记忆与聊天历史，避免延迟爆炸与干扰 |
+| **慢→快知识桥** | 读写与演化 `Playbook`，并可下发 1 句临场战术备忘 `active_stance`（≤120 字） | 仅看当前 `(game_id, context_id)` 的 Top-K `Playbook` 卡片 + `active_stance` + 当前合法原子动作 |
+| **盲区兜底** | 完整检索记忆并接管 | 陌生/低置信度自动通过 `escalate_unknown` 升级慢脑（附带记忆检索）；`RiskGovernor` 硬禁止快脑碰任何高价值/不可逆动作 |
+
    - **三态控制租约、防骗风控与退避保护**：`Fast` / `EscalatingHold` / `SlowOverride` 仲裁双脑控制权；`RiskGovernor` 实施高价值动作限额及“非可信输入触发拦截”；重复停滞自动指数退避并支持游戏事件瞬时唤醒。
 3. **四层隔离 SQLite 记忆与可演化 Playbook**：
    - Working（会话工作记忆）、Game Procedural（按 `game_id` 隔离的 `Playbook`）、Episodic（情景记忆）与跨游戏社交/日程约定。

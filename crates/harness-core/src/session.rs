@@ -81,6 +81,7 @@ struct SessionState {
     handle_to_playbook: HashMap<String, i64>,
     high_value_timestamps: VecDeque<DateTime<Utc>>,
     irreversible_count: usize,
+    active_stance: Option<String>,
 }
 
 /// Active per-game session attached to an always-on `PlayerRuntime`.
@@ -140,12 +141,27 @@ impl SessionRuntime {
                 handle_to_playbook: HashMap::new(),
                 high_value_timestamps: VecDeque::new(),
                 irreversible_count: 0,
+                active_stance: None,
             }),
         }))
     }
 
     pub async fn lease_state(&self) -> ControlLeaseState {
         self.state.lock().await.lease.clone()
+    }
+
+    /// Sets a bounded 1-line tactical stance (<=120 chars) from the Slow Brain for the Fast Brain.
+    pub async fn set_active_stance(&self, stance: Option<String>) {
+        let bounded = stance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect());
+        self.state.lock().await.active_stance = bounded;
+    }
+
+    pub async fn active_stance(&self) -> Option<String> {
+        self.state.lock().await.active_stance.clone()
     }
 
     fn set_lease_locked(&self, st: &mut SessionState, next: ControlLeaseState, reason: &str) {
@@ -450,11 +466,13 @@ impl SessionRuntime {
             sequence_steps: None,
         });
 
+        let current_stance = self.state.lock().await.active_stance.clone();
         let answer = self
             .decision_brain
             .decide(&DecisionQuery {
                 frame: frame.clone(),
                 candidates: candidates.clone(),
+                active_stance: current_stance,
             })
             .await?;
 
@@ -495,7 +513,7 @@ impl SessionRuntime {
                     .await;
             }
 
-            // Wake slow brain asynchronously/directly with taint-separated context
+            // Wake slow brain asynchronously/directly with taint-separated context + scoped memory recall
             let untrusted = frame
                 .untrusted_fields
                 .map(|m| {
@@ -505,7 +523,24 @@ impl SessionRuntime {
                     }]
                 })
                 .unwrap_or_default();
-            let _ = self
+            let recalled_memories = {
+                if let Ok(mem) = self.player.memory.lock() {
+                    let mut hits = mem
+                        .recall_memories_scoped(
+                            &frame.context_id,
+                            Some(&self.manifest.game_id),
+                            6,
+                        )
+                        .unwrap_or_default();
+                    if hits.is_empty() {
+                        hits = mem.list_recent_memories(6).unwrap_or_default();
+                    }
+                    hits
+                } else {
+                    vec![]
+                }
+            };
+            if let Ok(resp) = self
                 .player
                 .slow_brain
                 .deliberate(&SlowBrainRequest {
@@ -514,11 +549,15 @@ impl SessionRuntime {
                     trigger_reason: reason.clone(),
                     trusted_context: Value::Object(frame.trusted_preconditions),
                     untrusted_inputs: untrusted,
-                    memory_excerpts: vec![],
+                    memory_excerpts: recalled_memories,
                     available_actions: frame.available_atomic_actions,
                     player_foundation: None,
                 })
-                .await;
+                .await
+                && resp.active_stance.is_some()
+            {
+                self.set_active_stance(resp.active_stance).await;
+            }
 
             return Ok(DecisionHandlingOutcome::EscalatedToSlowBrain { reason });
         }
@@ -933,5 +972,73 @@ mod tests {
             )
             .await;
         assert!(self_init.is_ok());
+    }
+
+    #[tokio::test]
+    async fn escalation_recalls_memories_and_propagates_active_stance_to_fast_brain() {
+        struct RecordingSlowBrain {
+            seen_memories: std::sync::Mutex<usize>,
+        }
+        #[async_trait::async_trait]
+        impl crate::brain::SlowBrainProvider for RecordingSlowBrain {
+            async fn deliberate(&self, req: &SlowBrainRequest) -> Result<SlowBrainResponse> {
+                *self.seen_memories.lock().unwrap() = req.memory_excerpts.len();
+                Ok(SlowBrainResponse {
+                    thought_summary: "save big cooldowns".into(),
+                    active_stance: Some("Save MP for boss phase 2".into()),
+                    provider_tag: "recording".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let slow = Arc::new(RecordingSlowBrain {
+            seen_memories: std::sync::Mutex::new(0),
+        });
+        let store = PlayerMemoryStore::open_in_memory().unwrap();
+        store
+            .save_memory_scoped(
+                crate::MemoryScope::Game("sandbox-mock-2d".into()),
+                "sandbox-mock-2d",
+                crate::MemoryLayer::Episodic,
+                crate::Provenance::SelfReflection,
+                "boss,combat",
+                "Boss enraged at 30% HP in combat",
+                0.8,
+            )
+            .unwrap();
+        let mem = Arc::new(StdMutex::new(store));
+        let sink = InMemoryTelemetrySink::new();
+        let contact = InMemoryContactChannel::new(10);
+        let player = PlayerRuntime::new("p1", mem, slow.clone(), sink, contact);
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let session = SessionRuntime::connect(
+            player,
+            plugin,
+            Arc::new(DisabledDecisionBrain),
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let frame = DecisionFrame {
+            session_id: session.session_id.clone(),
+            frame_id: "frm_esc_mem".into(),
+            context_id: "combat".into(),
+            state_version: 1,
+            ttl_ms: 2000,
+            issued_at: Utc::now(),
+            trusted_preconditions: Map::new(),
+            untrusted_fields: None,
+            available_atomic_actions: vec!["move_to".into()],
+        };
+        let out = session.handle_decision_frame(frame).await.unwrap();
+        assert!(matches!(out, DecisionHandlingOutcome::EscalatedToSlowBrain { .. }));
+        assert!(*slow.seen_memories.lock().unwrap() >= 1);
+        assert_eq!(
+            session.active_stance().await.as_deref(),
+            Some("Save MP for boss phase 2")
+        );
     }
 }
