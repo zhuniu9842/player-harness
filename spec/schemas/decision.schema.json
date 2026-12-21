@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ogap.dev/schemas/0.2/decision.schema.json",
+  "title": "OGAP DecisionFrame & DecisionReply",
+  "type": "object",
+  "$defs": {
+    "DecisionFrame": {
+      "type": "object",
+      "required": ["session_id", "frame_id", "context_id", "state_version", "ttl_ms", "issued_at", "trusted_preconditions", "available_atomic_actions"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "frame_id": { "type": "string" },
+        "context_id": { "type": "string" },
+        "state_version": { "type": "integer", "minimum": 0 },
+        "ttl_ms": { "type": "integer", "minimum": 50 },
+        "issued_at": { "type": "string", "format": "date-time" },
+        "trusted_preconditions": { "type": "object" },
+        "untrusted_fields": { "type": "object" },
+        "available_atomic_actions": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "DecisionReply": {
+      "type": "object",
+      "required": ["session_id", "frame_id", "trace_id", "expected_state_version", "chosen_action", "confidence"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "frame_id": { "type": "string" },
+        "trace_id": { "type": "string" },
+        "expected_state_version": { "type": "integer", "minimum": 0 },
+        "chosen_action": { "type": "string" },
+        "sequence_steps": { "type": "array", "items": { "type": "object" } },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    }
+  }
+}

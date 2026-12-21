@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ogap.dev/schemas/0.2/manifest.schema.json",
+  "title": "OGAP GameManifest",
+  "type": "object",
+  "required": ["game_id", "game_version", "genre", "tick_mode", "observation_channels", "actions", "events", "parity_declaration"],
+  "properties": {
+    "game_id": { "type": "string", "minLength": 1 },
+    "game_version": { "type": "string" },
+    "genre": { "type": "string", "enum": ["action_rpg", "sandbox", "turn_based", "strategy", "social", "other"] },
+    "tick_mode": { "type": "string", "enum": ["realtime", "turn_based", "hybrid"] },
+    "observation_channels": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "description", "modality"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "modality": { "type": "string", "enum": ["json", "text", "image_ref"] },
+          "refresh_hint_ms": { "type": "integer", "minimum": 16 }
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "description", "input_schema", "concurrency_group", "risk_tier", "interruptible"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "input_schema": { "type": "object" },
+          "concurrency_group": { "type": "string" },
+          "modal_lock": { "type": ["string", "null"] },
+          "risk_tier": { "type": "string", "enum": ["normal", "high_value", "irreversible"] },
+          "interruptible": { "type": "boolean" },
+          "estimated_duration_ms": { "type": "integer", "minimum": 0 },
+          "rate_limit": {
+            "type": "object",
+            "required": ["enforced_by", "min_interval_ms"],
+            "properties": {
+              "enforced_by": { "type": "string", "enum": ["plugin", "server"] },
+              "min_interval_ms": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "default_urgency", "description"],
+        "properties": {
+          "kind": { "type": "string" },
+          "default_urgency": { "type": "string", "enum": ["high", "normal", "low"] },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "decision_contexts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["context_id", "cadence_ms", "default_ttl_ms", "atomic_action_names"],
+        "properties": {
+          "context_id": { "type": "string" },
+          "cadence_ms": { "type": "integer", "minimum": 50 },
+          "default_ttl_ms": { "type": "integer", "minimum": 50 },
+          "atomic_action_names": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "parity_declaration": {
+      "type": "object",
+      "required": ["tier", "visibility_boundary", "rule_enforcement", "server_modifications"],
+      "properties": {
+        "tier": { "type": "string", "enum": ["visual_only", "client_wire_data", "first_party_native"] },
+        "visibility_boundary": { "type": "string", "const": "player_visible_only" },
+        "rule_enforcement": { "type": "string", "const": "native_game_rules" },
+        "server_modifications": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

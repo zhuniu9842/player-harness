@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ogap.dev/schemas/0.2/action.schema.json",
+  "title": "OGAP Act, Cancel & ActionResult",
+  "type": "object",
+  "$defs": {
+    "ActParams": {
+      "type": "object",
+      "required": ["session_id", "trace_id", "action_name", "args"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "trace_id": { "type": "string" },
+        "action_name": { "type": "string" },
+        "args": { "type": "object" },
+        "expected_state_version": { "type": "integer", "minimum": 0 },
+        "sequence_steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["action_name", "args"],
+            "properties": {
+              "action_name": { "type": "string" },
+              "args": { "type": "object" },
+              "abort_on_event": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "CancelParams": {
+      "type": "object",
+      "required": ["session_id", "action_handle", "reason"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "action_handle": { "type": "string" },
+        "reason": { "type": "string" }
+      }
+    },
+    "ActionResult": {
+      "type": "object",
+      "required": ["session_id", "action_handle", "trace_id", "status", "completed_steps", "causal_trace", "state_version", "at"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "action_handle": { "type": "string" },
+        "trace_id": { "type": "string" },
+        "status": { "type": "string", "enum": ["completed", "interrupted", "failed"] },
+        "completed_steps": { "type": "integer", "minimum": 0 },
+        "failed_step": { "type": ["integer", "null"] },
+        "causal_trace": {
+          "type": "object",
+          "required": ["pre_state_summary", "post_state_summary"],
+          "properties": {
+            "pre_state_summary": { "type": "object" },
+            "interruption_reason": { "type": ["string", "null"] },
+            "post_state_summary": { "type": "object" }
+          }
+        },
+        "state_version": { "type": "integer", "minimum": 0 },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

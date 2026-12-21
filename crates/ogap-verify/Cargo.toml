@@ -1,0 +1,16 @@
+[package]
+name = "ogap-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OGAP v0.2 conformance verification CLI for community and first-party game plugins"
+
+[dependencies]
+chrono.workspace = true
+futures-util.workspace = true
+ogap-protocol = { path = "../ogap-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true

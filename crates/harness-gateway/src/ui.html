@@ -1,0 +1,610 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Game Harness · OGAP v0.2 Console</title>
+  <style>
+    :root {
+      --bg-light: #f5f7fb;
+      --bg-dark: #0f131a;
+      --surface-light: #ffffff;
+      --surface-dark: #171c26;
+      --surface-alt-light: #eef2f8;
+      --surface-alt-dark: #1f2633;
+      --border-light: #d7dfec;
+      --border-dark: #2c3547;
+      --text-light: #121826;
+      --text-dark: #e6ecf5;
+      --muted-light: #526075;
+      --muted-dark: #93a3ba;
+      --accent-light: #2457f5;
+      --accent-dark: #63a4ff;
+      --ok-light: #127a44;
+      --ok-dark: #3cd080;
+      --warn-light: #a15c00;
+      --warn-dark: #f7b955;
+      --danger-light: #b42318;
+      --danger-dark: #f97066;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --danger: var(--danger-light);
+
+      @media (prefers-color-scheme: dark) {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --danger: var(--danger-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --danger: light-dark(var(--danger-light), var(--danger-dark));
+      }
+
+      color-scheme: light dark;
+      accent-color: var(--accent);
+      scrollbar-color: var(--muted) var(--surface-alt);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 1rem 1.5rem;
+      background: var(--surface);
+      border-block-end: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-weight: 700;
+      font-size: 1.05rem;
+    }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+      font-size: 0.85rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.78rem;
+    }
+    .pill.ok { border-color: var(--ok); color: var(--ok); }
+    .pill.warn { border-color: var(--warn); color: var(--warn); }
+    .pill.danger { border-color: var(--danger); color: var(--danger); }
+
+    main {
+      max-inline-size: 1320px;
+      margin-inline: auto;
+      padding: 1rem 1.5rem 2.5rem;
+    }
+
+    .tablist {
+      display: flex;
+      overflow-x: auto;
+      gap: 0.25rem;
+      border-block-end: 1px solid var(--border);
+      margin-block-end: 1rem;
+    }
+
+    .tablist button[role="tab"] {
+      position: relative;
+      flex: none;
+      background: transparent;
+      border: 0;
+      color: var(--muted);
+      padding: 0.7rem 1.1rem;
+      font: inherit;
+      font-size: 0.92rem;
+      cursor: pointer;
+    }
+
+    .tablist button[role="tab"][aria-selected="true"] {
+      color: var(--accent);
+    }
+
+    .tablist button[role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 3px solid var(--accent);
+    }
+
+    .panel-grid {
+      display: grid;
+    }
+    .panel-grid > [role="tabpanel"] {
+      grid-area: 1 / 1;
+    }
+    .panel-inner {
+      display: grid;
+      gap: 1rem;
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.15rem;
+    }
+
+    .card h2 {
+      margin: 0 0 0.75rem;
+      font-size: 0.95rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .timeline {
+      max-block-size: 380px;
+      overflow: auto;
+      display: grid;
+      gap: 0.5rem;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.8rem;
+    }
+
+    .event-row {
+      padding: 0.5rem 0.65rem;
+      border-radius: 6px;
+      background: var(--surface-alt);
+      border-inline-start: 3px solid var(--accent);
+      word-break: break-word;
+    }
+    .event-row.lease { border-inline-start-color: var(--warn); }
+    .event-row.audit { border-inline-start-color: var(--danger); }
+    .event-row.result { border-inline-start-color: var(--ok); }
+
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(420px, 65vh);
+      container-type: inline-size;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.84rem;
+    }
+
+    caption {
+      text-align: start;
+      padding: 0.55rem 0.75rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-alt);
+      border-block-end: 1px solid var(--border);
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: var(--surface-alt);
+    }
+
+    th, td {
+      padding: 0.55rem 0.7rem;
+      text-align: start;
+      border-block-end: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--surface);
+      font-weight: 600;
+    }
+
+    @container (width < 600px) {
+      table, thead, tbody, tr, th, td { display: block; }
+      thead { display: none; }
+      tr { margin-block-end: 0.75rem; border-block-end: 2px solid var(--border); }
+      tbody th { position: sticky; inset-block-start: 0; z-index: 2; background: var(--surface-alt); }
+      td::before { content: attr(data-label) ": "; font-weight: 600; color: var(--muted); }
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 0.85rem;
+    }
+
+    label {
+      display: grid;
+      gap: 0.3rem;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    input, select, textarea {
+      font: inherit;
+      color: var(--text);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.45rem 0.6rem;
+    }
+
+    textarea {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      min-block-size: 260px;
+      width: 100%;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      align-items: center;
+    }
+
+    button.action {
+      padding: 0.5rem 0.95rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.86rem;
+      cursor: pointer;
+    }
+    button.action.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    pre.code {
+      margin: 0;
+      padding: 0.75rem;
+      background: var(--surface-alt);
+      border-radius: 6px;
+      overflow: auto;
+      max-block-size: 320px;
+      font-size: 0.78rem;
+      color-scheme: dark;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Game Harness · OGAP v0.2</span>
+      <span class="pill ok" id="ws-pill">WS: connecting</span>
+    </div>
+    <div class="status-strip">
+      <span class="pill" id="game-pill">game: -</span>
+      <span class="pill" id="player-pill">player: -</span>
+      <span class="pill" id="lease-pill">lease: -</span>
+      <span class="pill" id="parity-pill">parity: -</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="tablist" role="tablist" aria-label="Console views">
+      <button type="button" role="tab" id="tab-observer" aria-selected="true">Live Observer (Read-Only)</button>
+      <button type="button" role="tab" id="tab-memory" aria-selected="false">Memory, Social &amp; Playbooks</button>
+      <button type="button" role="tab" id="tab-config" aria-selected="false">Player &amp; Brain Config</button>
+      <button type="button" role="tab" id="tab-manifest" aria-selected="false">OGAP Manifest</button>
+    </div>
+
+    <div class="panel-grid">
+      <!-- Panel 1: Read-Only Live Observer -->
+      <section role="tabpanel" id="panel-observer" aria-labelledby="tab-observer" tabindex="0">
+        <div class="panel-inner">
+          <div class="cards">
+            <div class="card">
+              <h2>
+                <span>Real-Time Telemetry Stream</span>
+                <span class="btn-row">
+                  <button type="button" class="action" id="btn-load-replay">Load Replay Log</button>
+                  <button type="button" class="action" id="btn-clear-feed">Clear</button>
+                </span>
+              </h2>
+              <div class="timeline" id="telemetry-feed" aria-live="polite"></div>
+            </div>
+            <div class="card">
+              <h2>
+                <span>Current Taint-Separated Observation</span>
+                <button type="button" class="action" id="btn-refresh-obs">Refresh Observe</button>
+              </h2>
+              <pre class="code" id="obs-json">Loading...</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 2: Four-Layer Memory, Social Graph & Playbooks -->
+      <section role="tabpanel" id="panel-memory" aria-labelledby="tab-memory" hidden="until-found">
+        <div class="panel-inner">
+          <div class="btn-row">
+            <input type="search" id="mem-query" placeholder="Search memories (CJK / EN)..." aria-label="Search memories">
+            <button type="button" class="action primary" id="btn-refresh-mem">Refresh Memory &amp; Playbooks</button>
+          </div>
+
+          <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="mem-caption">
+            <table>
+              <caption id="mem-caption">Four-Layer Scoped Memories (Provenance Taint Enforced)</caption>
+              <thead>
+                <tr><th>ID</th><th>Scope</th><th>Layer</th><th>Provenance</th><th>Entities</th><th>Content</th></tr>
+              </thead>
+              <tbody id="mem-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="pb-caption">
+            <table>
+              <caption id="pb-caption">Game-Scoped Evolvable Playbooks</caption>
+              <thead>
+                <tr><th>Name</th><th>Context</th><th>Wins / Attempts</th><th>Avg Score</th><th>Last Causal Note</th></tr>
+              </thead>
+              <tbody id="pb-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="cards">
+            <div class="card">
+              <h2>Contacts</h2>
+              <pre class="code" id="contacts-json">[]</pre>
+            </div>
+            <div class="card">
+              <h2>Open Commitments</h2>
+              <pre class="code" id="commitments-json">[]</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 3: Player & Brain Configuration Studio -->
+      <section role="tabpanel" id="panel-config" aria-labelledby="tab-config" hidden="until-found">
+        <div class="panel-inner">
+          <div class="card">
+            <h2>
+              <span>External Player Profile JSON (Zero Hardcoding · Pre-Session Setup)</span>
+              <span class="btn-row">
+                <button type="button" class="action" id="btn-reload-cfg">Reload</button>
+                <button type="button" class="action primary" id="btn-save-cfg">Save Profile</button>
+              </span>
+            </h2>
+            <p style="margin:0 0 0.75rem;color:var(--muted);font-size:0.85rem;">
+              Secrets stay in <code>.env.local</code> and are never returned here. Changes apply cleanly to <code>player-bridge</code> on next start or reconnect.
+            </p>
+            <textarea id="cfg-editor" spellcheck="false" aria-label="Player JSON configuration"></textarea>
+            <p id="cfg-status" style="margin:0.5rem 0 0;font-size:0.84rem;color:var(--muted);"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 4: OGAP Manifest -->
+      <section role="tabpanel" id="panel-manifest" aria-labelledby="tab-manifest" hidden="until-found">
+        <div class="panel-inner">
+          <div class="card">
+            <h2>Active OGAP v0.2 GameManifest &amp; Parity Declaration</h2>
+            <pre class="code" id="manifest-json">Loading...</pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+    const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+
+    function activateTab(selectedTab) {
+      const idx = tabs.indexOf(selectedTab);
+      tabs.forEach((t, i) => {
+        const active = i === idx;
+        t.setAttribute('aria-selected', String(active));
+        if (active) {
+          panels[i].removeAttribute('hidden');
+          panels[i].setAttribute('tabindex', '0');
+        } else {
+          panels[i].setAttribute('hidden', 'until-found');
+          panels[i].removeAttribute('tabindex');
+        }
+      });
+      selectedTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+
+    tabs.forEach((tab, i) => {
+      tab.addEventListener('click', () => activateTab(tab));
+      tab.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight') { tabs[(i + 1) % tabs.length].focus(); activateTab(tabs[(i + 1) % tabs.length]); }
+        if (e.key === 'ArrowLeft') { tabs[(i - 1 + tabs.length) % tabs.length].focus(); activateTab(tabs[(i - 1 + tabs.length) % tabs.length]); }
+      });
+    });
+
+    panels.forEach((panel, i) => {
+      panel.addEventListener('beforematch', () => activateTab(tabs[i]));
+    });
+
+    const feedEl = document.getElementById('telemetry-feed');
+    function appendTelemetry(rec) {
+      const div = document.createElement('div');
+      let cls = 'event-row';
+      if (rec.kind === 'lease_transition') cls += ' lease';
+      else if (rec.kind === 'parity_audit') cls += ' audit';
+      else if (rec.kind === 'action_result') cls += ' result';
+      div.className = cls;
+      div.textContent = `#${rec.seq} [${rec.kind}] ${rec.at} :: ${JSON.stringify(rec.payload)}`;
+      feedEl.prepend(div);
+      while (feedEl.children.length > 200) feedEl.lastElementChild.remove();
+    }
+
+    async function refreshHealthAndManifest() {
+      const [hRes, mRes] = await Promise.all([fetch('/health'), fetch('/api/v1/manifest')]);
+      const h = await hRes.json();
+      const m = await mRes.json();
+      document.getElementById('game-pill').textContent = `game: ${h.game_id}`;
+      document.getElementById('player-pill').textContent = `player: ${h.player_id}`;
+      document.getElementById('lease-pill').textContent = `lease: ${typeof h.lease_state === 'string' ? h.lease_state : Object.keys(h.lease_state)[0]}`;
+      document.getElementById('parity-pill').textContent = `parity: ${m.parity_declaration?.tier || '-'}`;
+      document.getElementById('manifest-json').textContent = JSON.stringify(m, null, 2);
+    }
+
+    async function refreshObserve() {
+      const r = await fetch('/api/v1/observe');
+      document.getElementById('obs-json').textContent = JSON.stringify(await r.json(), null, 2);
+    }
+
+    async function refreshMemoryAndPlaybooks() {
+      const q = encodeURIComponent(document.getElementById('mem-query').value || '');
+      const [memRes, pbRes, socRes] = await Promise.all([
+        fetch(`/api/v1/observer/memories?q=${q}`),
+        fetch('/api/v1/observer/playbooks'),
+        fetch('/api/v1/observer/social'),
+      ]);
+      const mems = await memRes.json();
+      const pbs = await pbRes.json();
+      const soc = await socRes.json();
+
+      const memBody = document.getElementById('mem-tbody');
+      memBody.replaceChildren();
+      for (const m of (mems.memories || [])) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<th>${m.id}</th><td data-label="Scope"></td><td data-label="Layer"></td><td data-label="Provenance"></td><td data-label="Entities"></td><td data-label="Content"></td>`;
+        const cells = tr.querySelectorAll('td');
+        cells[0].textContent = typeof m.scope === 'string' ? m.scope : JSON.stringify(m.scope);
+        cells[1].textContent = m.layer;
+        cells[2].textContent = m.provenance;
+        cells[3].textContent = m.entities;
+        cells[4].textContent = m.content;
+        memBody.appendChild(tr);
+      }
+
+      const pbBody = document.getElementById('pb-tbody');
+      pbBody.replaceChildren();
+      for (const p of (pbs.playbooks || [])) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<th></th><td data-label="Context"></td><td data-label="Wins / Attempts"></td><td data-label="Avg Score"></td><td data-label="Last Causal Note"></td>`;
+        tr.querySelector('th').textContent = p.name;
+        const cells = tr.querySelectorAll('td');
+        cells[0].textContent = p.context_id;
+        cells[1].textContent = `${p.successes} / ${p.attempts}`;
+        cells[2].textContent = Number(p.avg_outcome_score).toFixed(2);
+        cells[3].textContent = p.last_causal_note;
+        pbBody.appendChild(tr);
+      }
+
+      document.getElementById('contacts-json').textContent = JSON.stringify(soc.contacts || [], null, 2);
+      document.getElementById('commitments-json').textContent = JSON.stringify(soc.commitments || [], null, 2);
+    }
+
+    async function loadConfig() {
+      const r = await fetch('/api/v1/config/player');
+      const d = await r.json();
+      document.getElementById('cfg-editor').value = d.raw || JSON.stringify(d, null, 2);
+      document.getElementById('cfg-status').textContent = d.path ? `Loaded: ${d.path}` : (d.error || '');
+    }
+
+    async function saveConfig() {
+      const raw = document.getElementById('cfg-editor').value;
+      try { JSON.parse(raw); } catch (e) {
+        document.getElementById('cfg-status').textContent = `Invalid JSON: ${e.message}`;
+        return;
+      }
+      const r = await fetch('/api/v1/config/player', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: raw,
+      });
+      const d = await r.json();
+      document.getElementById('cfg-status').textContent = d.ok ? `Saved to ${d.path}` : `Save failed: ${d.error}`;
+    }
+
+    async function loadReplay() {
+      const r = await fetch('/api/v1/observer/replay');
+      const d = await r.json();
+      feedEl.replaceChildren();
+      for (const rec of (d.records || [])) appendTelemetry(rec);
+    }
+
+    function connectWs() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/ws/telemetry`);
+      const pill = document.getElementById('ws-pill');
+      ws.onopen = () => { pill.textContent = 'WS: live (read-only)'; pill.className = 'pill ok'; };
+      ws.onclose = () => { pill.textContent = 'WS: disconnected'; pill.className = 'pill warn'; setTimeout(connectWs, 2500); };
+      ws.onmessage = (ev) => {
+        try { appendTelemetry(JSON.parse(ev.data)); refreshHealthAndManifest(); } catch {}
+      };
+    }
+
+    document.getElementById('btn-refresh-obs').addEventListener('click', refreshObserve);
+    document.getElementById('btn-refresh-mem').addEventListener('click', refreshMemoryAndPlaybooks);
+    document.getElementById('btn-reload-cfg').addEventListener('click', loadConfig);
+    document.getElementById('btn-save-cfg').addEventListener('click', saveConfig);
+    document.getElementById('btn-load-replay').addEventListener('click', loadReplay);
+    document.getElementById('btn-clear-feed').addEventListener('click', () => feedEl.replaceChildren());
+
+    refreshHealthAndManifest();
+    refreshObserve();
+    refreshMemoryAndPlaybooks();
+    loadConfig();
+    connectWs();
+  </script>
+</body>
+</html>

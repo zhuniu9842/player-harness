@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ogap.dev/schemas/0.2/event.schema.json",
+  "title": "OGAP Event Notification Params",
+  "type": "object",
+  "required": ["session_id", "event_id", "seq", "state_version", "kind", "urgency", "at", "trusted_meta"],
+  "properties": {
+    "session_id": { "type": "string" },
+    "event_id": { "type": "string" },
+    "seq": { "type": "integer", "minimum": 0 },
+    "state_version": { "type": "integer", "minimum": 0 },
+    "kind": { "type": "string" },
+    "urgency": { "type": "string", "enum": ["high", "normal", "low"] },
+    "at": { "type": "string", "format": "date-time" },
+    "trusted_meta": { "type": "object" },
+    "untrusted_fields": { "type": "object" }
+  }
+}

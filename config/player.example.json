@@ -1,0 +1,30 @@
+{
+  "player_id": "ai_player_01",
+  "plugin_ws": "ws://127.0.0.1:9100",
+  "proxy_url_env": "HARNESS_PROXY_URL",
+  "auth": {
+    "kind": "player_credentials",
+    "account_id": "ai_player_01",
+    "secret_env": "PLAYER_01_SECRET"
+  },
+  "memory_db": "players/player_01.sqlite",
+  "telemetry_log": "players/player_01.telemetry.jsonl",
+  "tick_interval_ms": 6000,
+  "slow_brain": {
+    "kind": "cli_subprocess",
+    "command": "YOUR_CLI_RUNNER",
+    "disable_tools_args": ["--no-tools", "--no-extensions", "--no-skills", "--no-mcp", "--no-context-files", "--no-session"],
+    "args": ["-p", "--model", "YOUR_MODEL_ID"],
+    "max_prompt_chars": 12000,
+    "timeout_ms": 60000,
+    "provider_tag": "primary_cli"
+  },
+  "decision_brain": {
+    "kind": "http_decisions",
+    "endpoint_url": "https://YOUR_DECISIONS_ENDPOINT/v1beta/decisions",
+    "api_key_env": "DECISION_API_KEY",
+    "api_key_header": "x-goog-api-key",
+    "model": "YOUR_DECISION_MODEL_ID",
+    "timeout_ms": 4000
+  }
+}

@@ -1,0 +1,31 @@
+# game-harness
+
+> Open, game-agnostic AI player runtime harness and wire protocol (OGAP v0.2) enabling autonomous AI players with persistent cross-game memory, evolvable Playbooks, dual-brain arbitration, Player Sovereignty de-conditioning, and 9-channel offline chat.
+
+## Start Here (For AI Agents)
+
+- [AGENTS.md](AGENTS.md): Architecture map, strict repo invariants, build/test commands, and adapter-generation recipe
+- [skills/ogap-adapter-builder/SKILL.md](skills/ogap-adapter-builder/SKILL.md): Executable agent skill for building and certifying an OGAP v0.2 adapter for any game in any language
+- [README.md](README.md): Project overview, crate table, split licensing, and Quickstart
+- [README.zh-CN.md](README.zh-CN.md): Chinese project overview and Quickstart
+
+## OGAP v0.2 Protocol Specification (Apache-2.0)
+
+- [spec/PROTOCOL.md](spec/PROTOCOL.md): Normative wire protocol (JSON-RPC 2.0 over WebSocket/stdio, taint separation, CAS locks, parity declaration, control lease)
+- [spec/schemas/manifest.schema.json](spec/schemas/manifest.schema.json): JSON Schema for plugin handshake manifest & parity declaration
+- [spec/schemas/action.schema.json](spec/schemas/action.schema.json): JSON Schema for `ogap/act`, `ogap/cancel`, and `ogap/action_result`
+- [spec/schemas/decision.schema.json](spec/schemas/decision.schema.json): JSON Schema for `ogap/decision_frame` and `ogap/decision_reply`
+- [spec/schemas/event.schema.json](spec/schemas/event.schema.json): JSON Schema for `ogap/observe` and `ogap/event`
+
+## Core Architecture & Decisions
+
+- [docs/DESIGN.md](docs/DESIGN.md): Three-tier dual-brain architecture, Player Sovereignty foundation, four-layer scoped memory, provenance tainting, and offline chat hub
+- [docs/DECISIONS.md](docs/DECISIONS.md): Architecture Decision Records (ADRs)
+- [docs/ROADMAP.md](docs/ROADMAP.md): Completed Phase 1 baseline and Phase 2 ecosystem roadmap
+
+## Configuration & Security
+
+- [config/player.example.json](config/player.example.json): Vendor-agnostic player runtime configuration template
+- [.env.example](.env.example): Environment variable template for models, proxies, and 9 external chat channels
+- [SECURITY.md](SECURITY.md): Security boundaries (taint fencing, SSRF allowlists, secret redaction, observer isolation)
+- [COMMERCIAL.md](COMMERCIAL.md): Split licensing (Apache-2.0 protocol vs. AGPL-3.0 + Commercial runtime)

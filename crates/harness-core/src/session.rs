@@ -1,0 +1,831 @@
+//! On-demand `SessionRuntime`: OGAP v0.2 Host with Three-State Dual-Brain Control Lease,
+//! Deterministic Action Risk Governor, Stale-Frame Drop, and Playbook Causal Feedback Loop.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use ogap_protocol::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::brain::{
+    CandidateKind, DecisionBrainProvider, DecisionCandidate, DecisionQuery,
+    ESCALATE_UNKNOWN_CANDIDATE, SlowBrainRequest, UntrustedSnippet,
+};
+use crate::error::{HarnessError, Result};
+use crate::runtime::PlayerRuntime;
+use crate::telemetry::TelemetryKind;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlLeaseState {
+    Fast,
+    EscalatingHold {
+        since: DateTime<Utc>,
+        reason: String,
+    },
+    SlowOverride {
+        owner_trace_id: String,
+        concurrency_group: String,
+        expires_at: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiskGovernorConfig {
+    pub max_high_value_per_hour: usize,
+    pub max_irreversible_per_session: usize,
+    pub min_fast_confidence: f64,
+    pub max_playbooks_per_frame: usize,
+    pub slow_override_ttl_ms: i64,
+}
+
+impl Default for RiskGovernorConfig {
+    fn default() -> Self {
+        Self {
+            max_high_value_per_hour: 5,
+            max_irreversible_per_session: 2,
+            min_fast_confidence: 0.55,
+            max_playbooks_per_frame: 6,
+            slow_override_ttl_ms: 8000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionHandlingOutcome {
+    DeferredBySlowOverride,
+    DroppedStaleLocal,
+    EscalatedToSlowBrain { reason: String },
+    Dispatched {
+        action_handle: String,
+        playbook_id: Option<i64>,
+    },
+}
+
+struct SessionState {
+    lease: ControlLeaseState,
+    active_fast_handles: HashMap<String, String>, // concurrency_group -> action_handle
+    handle_to_playbook: HashMap<String, i64>,
+    high_value_timestamps: VecDeque<DateTime<Utc>>,
+    irreversible_count: usize,
+}
+
+/// Active per-game session attached to an always-on `PlayerRuntime`.
+pub struct SessionRuntime {
+    pub player: Arc<PlayerRuntime>,
+    pub plugin: Arc<dyn OgapPlugin>,
+    pub decision_brain: Arc<dyn DecisionBrainProvider>,
+    pub session_id: String,
+    pub manifest: GameManifest,
+    pub risk_cfg: RiskGovernorConfig,
+    state: Mutex<SessionState>,
+}
+
+impl SessionRuntime {
+    pub async fn connect(
+        player: Arc<PlayerRuntime>,
+        plugin: Arc<dyn OgapPlugin>,
+        decision_brain: Arc<dyn DecisionBrainProvider>,
+        auth: PlayerAuth,
+        risk_cfg: RiskGovernorConfig,
+    ) -> Result<Arc<Self>> {
+        let hs = plugin
+            .handshake(HandshakeParams {
+                protocol_ver: OGAP_PROTOCOL_VERSION.into(),
+                auth,
+                resume_session_id: None,
+                last_acked_seq: None,
+            })
+            .await
+            .map_err(|e| HarnessError::Adapter(format!("handshake error {}: {}", e.code, e.message)))?;
+
+        hs.manifest
+            .validate()
+            .map_err(|e| HarnessError::ParityViolation(format!("invalid game manifest: {e}")))?;
+
+        player.telemetry.emit(
+            &player.player_id,
+            Some(&hs.session_id),
+            TelemetryKind::Handshake,
+            json!({
+                "game_id": hs.manifest.game_id,
+                "protocol_ver": hs.protocol_ver,
+                "parity_tier": hs.manifest.parity_declaration.tier,
+            }),
+        );
+
+        Ok(Arc::new(Self {
+            player,
+            plugin,
+            decision_brain,
+            session_id: hs.session_id,
+            manifest: hs.manifest,
+            risk_cfg,
+            state: Mutex::new(SessionState {
+                lease: ControlLeaseState::Fast,
+                active_fast_handles: HashMap::new(),
+                handle_to_playbook: HashMap::new(),
+                high_value_timestamps: VecDeque::new(),
+                irreversible_count: 0,
+            }),
+        }))
+    }
+
+    pub async fn lease_state(&self) -> ControlLeaseState {
+        self.state.lock().await.lease.clone()
+    }
+
+    fn set_lease_locked(&self, st: &mut SessionState, next: ControlLeaseState, reason: &str) {
+        let prev = st.lease.clone();
+        st.lease = next.clone();
+        self.player.telemetry.emit(
+            &self.player.player_id,
+            Some(&self.session_id),
+            TelemetryKind::LeaseTransition,
+            json!({ "from": prev, "to": next, "reason": reason }),
+        );
+    }
+
+    fn enforce_risk_locked(
+        &self,
+        st: &mut SessionState,
+        spec: &ActionSpec,
+        is_fast_path: bool,
+    ) -> Result<()> {
+        if is_fast_path && spec.risk_tier != RiskTier::Normal {
+            self.player.telemetry.emit(
+                &self.player.player_id,
+                Some(&self.session_id),
+                TelemetryKind::ParityAudit,
+                json!({
+                    "blocked_action": spec.name,
+                    "risk_tier": spec.risk_tier,
+                    "reason": "fast_brain_cannot_execute_high_risk_action"
+                }),
+            );
+            return Err(HarnessError::ParityViolation(format!(
+                "fast brain forbidden from executing {:?} action `{}`",
+                spec.risk_tier, spec.name
+            )));
+        }
+
+        let now = Utc::now();
+        match spec.risk_tier {
+            RiskTier::Normal => Ok(()),
+            RiskTier::HighValue => {
+                let cutoff = now - Duration::hours(1);
+                while let Some(front) = st.high_value_timestamps.front() {
+                    if *front < cutoff {
+                        st.high_value_timestamps.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if st.high_value_timestamps.len() >= self.risk_cfg.max_high_value_per_hour {
+                    self.player.telemetry.emit(
+                        &self.player.player_id,
+                        Some(&self.session_id),
+                        TelemetryKind::ParityAudit,
+                        json!({
+                            "blocked_action": spec.name,
+                            "code": ERR_RISK_CAP_EXCEEDED,
+                            "reason": "max_high_value_per_hour exceeded"
+                        }),
+                    );
+                    return Err(HarnessError::ParityViolation(format!(
+                        "risk cap exceeded ({}): high_value action `{}` blocked",
+                        ERR_RISK_CAP_EXCEEDED, spec.name
+                    )));
+                }
+                st.high_value_timestamps.push_back(now);
+                Ok(())
+            }
+            RiskTier::Irreversible => {
+                if st.irreversible_count >= self.risk_cfg.max_irreversible_per_session {
+                    self.player.telemetry.emit(
+                        &self.player.player_id,
+                        Some(&self.session_id),
+                        TelemetryKind::ParityAudit,
+                        json!({
+                            "blocked_action": spec.name,
+                            "code": ERR_RISK_CAP_EXCEEDED,
+                            "reason": "max_irreversible_per_session exceeded"
+                        }),
+                    );
+                    return Err(HarnessError::ParityViolation(format!(
+                        "risk cap exceeded ({}): irreversible action `{}` blocked",
+                        ERR_RISK_CAP_EXCEEDED, spec.name
+                    )));
+                }
+                st.irreversible_count += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Slow-Brain / MCP mutating action entry point:
+    /// Acquires `SLOW_OVERRIDE`, preempts conflicting fast-brain action handles via `ogap/cancel`,
+    /// executes `ogap/act`, and automatically releases the lease back to `FAST`.
+    pub async fn execute_slow_action(
+        &self,
+        trace_id: String,
+        action_name: String,
+        args: Map<String, Value>,
+        expected_state_version: Option<u64>,
+    ) -> Result<ActResult> {
+        let spec = self.manifest.action_spec(&action_name).ok_or_else(|| {
+            HarnessError::ParityViolation(format!("action `{action_name}` not declared in manifest"))
+        })?;
+
+        let handle_to_cancel = {
+            let mut st = self.state.lock().await;
+            self.enforce_risk_locked(&mut st, spec, false)?;
+            self.set_lease_locked(
+                &mut st,
+                ControlLeaseState::SlowOverride {
+                    owner_trace_id: trace_id.clone(),
+                    concurrency_group: spec.concurrency_group.clone(),
+                    expires_at: Utc::now() + Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms),
+                },
+                "slow_brain_mutating_call",
+            );
+            st.active_fast_handles.remove(&spec.concurrency_group)
+        };
+
+        if let Some(conflict_handle) = handle_to_cancel {
+            self.player.telemetry.emit(
+                &self.player.player_id,
+                Some(&self.session_id),
+                TelemetryKind::CancelIssued,
+                json!({ "action_handle": conflict_handle, "reason": "slow_override_preemption" }),
+            );
+            let _ = self
+                .plugin
+                .cancel(CancelParams {
+                    session_id: self.session_id.clone(),
+                    action_handle: conflict_handle,
+                    reason: "slow_override_preemption".into(),
+                })
+                .await;
+        }
+
+        self.player.telemetry.emit(
+            &self.player.player_id,
+            Some(&self.session_id),
+            TelemetryKind::ActIssued,
+            json!({ "trace_id": trace_id, "action_name": action_name, "source": "slow_brain" }),
+        );
+
+        let rpc_res = self
+            .plugin
+            .act(ActParams {
+                session_id: self.session_id.clone(),
+                trace_id: trace_id.clone(),
+                action_name: action_name.clone(),
+                args,
+                expected_state_version,
+                sequence_steps: None,
+            })
+            .await;
+
+        // Auto-release lease back to Fast
+        {
+            let mut st = self.state.lock().await;
+            self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_override_completed");
+        }
+
+        let act_res = rpc_res
+            .map_err(|e| HarnessError::Adapter(format!("act error {}: {}", e.code, e.message)))?;
+
+        self.player.telemetry.emit(
+            &self.player.player_id,
+            Some(&self.session_id),
+            TelemetryKind::ActAccepted,
+            json!({
+                "trace_id": trace_id,
+                "action_handle": act_res.action_handle,
+                "state_version": act_res.state_version,
+            }),
+        );
+        Ok(act_res)
+    }
+
+    /// Processes an incoming `ogap/decision_frame` through the Fast Brain + Playbook selector.
+    pub async fn handle_decision_frame(
+        &self,
+        frame: DecisionFrame,
+    ) -> Result<DecisionHandlingOutcome> {
+        self.player.telemetry.emit(
+            &self.player.player_id,
+            Some(&self.session_id),
+            TelemetryKind::DecisionFrame,
+            json!({
+                "frame_id": frame.frame_id,
+                "context_id": frame.context_id,
+                "state_version": frame.state_version,
+                "ttl_ms": frame.ttl_ms,
+            }),
+        );
+
+        // Defer if SlowOverride lease is currently held and unexpired
+        {
+            let mut st = self.state.lock().await;
+            if let ControlLeaseState::SlowOverride { expires_at, .. } = st.lease {
+                if Utc::now() < expires_at {
+                    return Ok(DecisionHandlingOutcome::DeferredBySlowOverride);
+                }
+                self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_override_expired");
+            }
+        }
+
+        // Build bounded candidates: Top-K game-scoped Playbooks + legal atomic actions + escalate_unknown
+        let playbooks = {
+            let mem = self
+                .player
+                .memory
+                .lock()
+                .map_err(|_| HarnessError::Adapter("memory lock poisoned".into()))?;
+            mem.top_active_playbooks(
+                &self.manifest.game_id,
+                &frame.context_id,
+                self.risk_cfg.max_playbooks_per_frame,
+            )?
+        };
+
+        let mut candidates = Vec::new();
+        for pb in playbooks {
+            if let Some(first_step) = pb.steps.first()
+                && frame.available_atomic_actions.contains(&first_step.action_name)
+            {
+                candidates.push(DecisionCandidate {
+                    id: format!("playbook:{}", pb.id),
+                    kind: CandidateKind::Playbook,
+                    action_name: first_step.action_name.clone(),
+                    description: format!(
+                        "Playbook `{}` (score={:.2}, wins={}/{}, note={})",
+                        pb.name, pb.avg_outcome_score, pb.successes, pb.attempts, pb.last_causal_note
+                    ),
+                    playbook_id: Some(pb.id),
+                    sequence_steps: Some(pb.steps),
+                });
+            }
+        }
+
+        for act_name in &frame.available_atomic_actions {
+            candidates.push(DecisionCandidate {
+                id: format!("atomic:{act_name}"),
+                kind: CandidateKind::Atomic,
+                action_name: act_name.clone(),
+                description: self
+                    .manifest
+                    .action_spec(act_name)
+                    .map(|s| s.description.clone())
+                    .unwrap_or_else(|| act_name.clone()),
+                playbook_id: None,
+                sequence_steps: None,
+            });
+        }
+
+        candidates.push(DecisionCandidate {
+            id: ESCALATE_UNKNOWN_CANDIDATE.into(),
+            kind: CandidateKind::EscalateUnknown,
+            action_name: ESCALATE_UNKNOWN_CANDIDATE.into(),
+            description: "Situation unfamiliar or risky; hold and escalate to slow brain".into(),
+            playbook_id: None,
+            sequence_steps: None,
+        });
+
+        let answer = self
+            .decision_brain
+            .decide(&DecisionQuery {
+                frame: frame.clone(),
+                candidates: candidates.clone(),
+            })
+            .await?;
+
+        // Local stale-frame drop before hitting the wire
+        let elapsed_ms = (Utc::now() - frame.issued_at).num_milliseconds();
+        if elapsed_ms > frame.ttl_ms as i64 {
+            return Ok(DecisionHandlingOutcome::DroppedStaleLocal);
+        }
+
+        // Escalate on explicit `escalate_unknown` or low confidence
+        if answer.chosen_candidate_id == ESCALATE_UNKNOWN_CANDIDATE
+            || answer.confidence < self.risk_cfg.min_fast_confidence
+        {
+            let reason = format!(
+                "decision_escalated: chosen={} conf={:.2} tag={}",
+                answer.chosen_candidate_id, answer.confidence, answer.rationale_tag
+            );
+            let handles_to_cancel: Vec<String> = {
+                let mut st = self.state.lock().await;
+                self.set_lease_locked(
+                    &mut st,
+                    ControlLeaseState::EscalatingHold {
+                        since: Utc::now(),
+                        reason: reason.clone(),
+                    },
+                    "fast_brain_escalate",
+                );
+                st.active_fast_handles.drain().map(|(_, h)| h).collect()
+            };
+            for h in handles_to_cancel {
+                let _ = self
+                    .plugin
+                    .cancel(CancelParams {
+                        session_id: self.session_id.clone(),
+                        action_handle: h,
+                        reason: "escalating_hold".into(),
+                    })
+                    .await;
+            }
+
+            // Wake slow brain asynchronously/directly with taint-separated context
+            let untrusted = frame
+                .untrusted_fields
+                .map(|m| {
+                    vec![UntrustedSnippet {
+                        source: "decision_frame".into(),
+                        payload: Value::Object(m),
+                    }]
+                })
+                .unwrap_or_default();
+            let _ = self
+                .player
+                .slow_brain
+                .deliberate(&SlowBrainRequest {
+                    player_id: self.player.player_id.clone(),
+                    game_id: Some(self.manifest.game_id.clone()),
+                    trigger_reason: reason.clone(),
+                    trusted_context: Value::Object(frame.trusted_preconditions),
+                    untrusted_inputs: untrusted,
+                    memory_excerpts: vec![],
+                    available_actions: frame.available_atomic_actions,
+                })
+                .await;
+
+            return Ok(DecisionHandlingOutcome::EscalatedToSlowBrain { reason });
+        }
+
+        let chosen = candidates
+            .into_iter()
+            .find(|c| c.id == answer.chosen_candidate_id)
+            .ok_or_else(|| {
+                HarnessError::Adapter(format!(
+                    "decision brain returned unknown candidate: {}",
+                    answer.chosen_candidate_id
+                ))
+            })?;
+
+        let spec = self.manifest.action_spec(&chosen.action_name).ok_or_else(|| {
+            HarnessError::ParityViolation(format!(
+                "chosen action `{}` not declared in manifest",
+                chosen.action_name
+            ))
+        })?;
+
+        // Enforce risk governor (fast brain may NEVER invoke high_value / irreversible)
+        {
+            let mut st = self.state.lock().await;
+            self.enforce_risk_locked(&mut st, spec, true)?;
+        }
+
+        let trace_id = format!("fast_{}", Uuid::new_v4().simple());
+        let reply = self
+            .plugin
+            .decision_reply(DecisionReplyParams {
+                session_id: self.session_id.clone(),
+                frame_id: frame.frame_id.clone(),
+                trace_id,
+                expected_state_version: frame.state_version,
+                chosen_action: chosen.action_name.clone(),
+                sequence_steps: chosen.sequence_steps,
+                confidence: answer.confidence,
+            })
+            .await
+            .map_err(|e| {
+                HarnessError::Adapter(format!("decision_reply error {}: {}", e.code, e.message))
+            })?;
+
+        {
+            let mut st = self.state.lock().await;
+            st.active_fast_handles
+                .insert(spec.concurrency_group.clone(), reply.action_handle.clone());
+            if let Some(pb_id) = chosen.playbook_id {
+                st.handle_to_playbook
+                    .insert(reply.action_handle.clone(), pb_id);
+            }
+        }
+
+        self.player.telemetry.emit(
+            &self.player.player_id,
+            Some(&self.session_id),
+            TelemetryKind::DecisionReply,
+            json!({
+                "frame_id": frame.frame_id,
+                "chosen_candidate": chosen.id,
+                "action_handle": reply.action_handle,
+                "playbook_id": chosen.playbook_id,
+                "confidence": answer.confidence,
+                "latency_ms": answer.latency_ms,
+            }),
+        );
+
+        Ok(DecisionHandlingOutcome::Dispatched {
+            action_handle: reply.action_handle,
+            playbook_id: chosen.playbook_id,
+        })
+    }
+
+    /// Closes the Playbook causal feedback loop when `ogap/action_result` arrives.
+    pub async fn handle_action_result(&self, result: ActionResultNotification) -> Result<()> {
+        self.player.telemetry.emit(
+            &self.player.player_id,
+            Some(&self.session_id),
+            TelemetryKind::ActionResult,
+            serde_json::to_value(&result)?,
+        );
+
+        let maybe_pb_id = {
+            let mut st = self.state.lock().await;
+            st.active_fast_handles
+                .retain(|_, handle| handle != &result.action_handle);
+            st.handle_to_playbook.remove(&result.action_handle)
+        };
+
+        if let Some(pb_id) = maybe_pb_id {
+            let (success, score) = match result.status {
+                ActionExecutionStatus::Completed => (true, 1.0),
+                ActionExecutionStatus::Interrupted => (false, 0.3),
+                ActionExecutionStatus::Failed => (false, 0.0),
+            };
+            let note = result
+                .causal_trace
+                .interruption_reason
+                .clone()
+                .unwrap_or_else(|| format!("{:?} ({} steps)", result.status, result.completed_steps));
+            let mem = self
+                .player
+                .memory
+                .lock()
+                .map_err(|_| HarnessError::Adapter("memory lock poisoned".into()))?;
+            mem.record_playbook_outcome(pb_id, success, score, &note)?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    use crate::brain::{
+        DisabledDecisionBrain, MockSlowBrain, RuleMockDecisionBrain, SlowBrainResponse,
+    };
+    use crate::memory::PlayerMemoryStore;
+    use crate::runtime::InMemoryContactChannel;
+    use crate::telemetry::InMemoryTelemetrySink;
+
+    fn make_player() -> (Arc<PlayerRuntime>, Arc<InMemoryTelemetrySink>) {
+        let mem = Arc::new(StdMutex::new(PlayerMemoryStore::open_in_memory().unwrap()));
+        let slow = Arc::new(MockSlowBrain {
+            fixed_response: SlowBrainResponse {
+                thought_summary: "deliberated".into(),
+                provider_tag: "mock_slow".into(),
+                ..Default::default()
+            },
+            fail_always: false,
+        });
+        let sink = InMemoryTelemetrySink::new();
+        let contact = InMemoryContactChannel::new(10);
+        let rt = PlayerRuntime::new("ai_tester", mem, slow, sink.clone(), contact);
+        (rt, sink)
+    }
+
+    fn test_auth() -> PlayerAuth {
+        PlayerAuth {
+            kind: PlayerAuthKind::PlayerCredentials,
+            account_id: "ai_tester".into(),
+            secret: "secret_123".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_override_preempts_fast_action_and_restores_lease() {
+        let (player, sink) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let fast = Arc::new(RuleMockDecisionBrain {
+            preferred_candidate: Some("atomic:channel_cast".into()),
+            confidence: 0.9,
+            simulated_delay_ms: 0,
+        });
+        let session = SessionRuntime::connect(
+            player,
+            plugin.clone(),
+            fast,
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let frame = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let outcome = session.handle_decision_frame(frame).await.unwrap();
+        assert!(matches!(outcome, DecisionHandlingOutcome::Dispatched { .. }));
+
+        // Slow brain issues action in the same concurrency_group ("combat"), preempting fast handle
+        let act = session
+            .execute_slow_action(
+                "slow_preempt_1".into(),
+                "channel_cast".into(),
+                serde_json::from_value(json!({"duration_ms": 50})).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(act.accepted);
+        assert_eq!(session.lease_state().await, ControlLeaseState::Fast);
+
+        let records = sink.snapshot();
+        assert!(records.iter().any(|r| r.kind == TelemetryKind::CancelIssued));
+        assert!(
+            records
+                .iter()
+                .filter(|r| r.kind == TelemetryKind::LeaseTransition)
+                .count()
+                >= 2
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_decision_brain_gracefully_escalates_to_slow_hold() {
+        let (player, _) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let session = SessionRuntime::connect(
+            player,
+            plugin.clone(),
+            Arc::new(DisabledDecisionBrain),
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let frame = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let outcome = session.handle_decision_frame(frame).await.unwrap();
+        assert!(matches!(
+            outcome,
+            DecisionHandlingOutcome::EscalatedToSlowBrain { .. }
+        ));
+        assert!(matches!(
+            session.lease_state().await,
+            ControlLeaseState::EscalatingHold { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_decision_frame_is_dropped_locally_when_rtt_exceeds_ttl() {
+        let (player, _) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let slow_fast = Arc::new(RuleMockDecisionBrain {
+            preferred_candidate: Some("atomic:move_to".into()),
+            confidence: 0.9,
+            simulated_delay_ms: 80,
+        });
+        let session = SessionRuntime::connect(
+            player,
+            plugin.clone(),
+            slow_fast,
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let frame = plugin.emit_decision_frame(50, Utc::now()).await.unwrap();
+        let outcome = session.handle_decision_frame(frame).await.unwrap();
+        assert_eq!(outcome, DecisionHandlingOutcome::DroppedStaleLocal);
+    }
+
+    #[tokio::test]
+    async fn playbook_causal_feedback_loop_updates_playbook_stats() {
+        let (player, _) = make_player();
+        let pb_id = {
+            let mem = player.memory.lock().unwrap();
+            mem.upsert_playbook(
+                "sandbox-mock-2d",
+                "tactical_encounter",
+                "evasive_step",
+                &json!({"threat_nearby": true}),
+                &[SequenceStep {
+                    action_name: "move_to".into(),
+                    args: Map::new(),
+                    abort_on_event: vec!["stun".into()],
+                }],
+            )
+            .unwrap()
+        };
+
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let mut rx = plugin.subscribe_notifications();
+        let fast = Arc::new(RuleMockDecisionBrain {
+            preferred_candidate: Some(format!("playbook:{pb_id}")),
+            confidence: 0.92,
+            simulated_delay_ms: 0,
+        });
+        let session = SessionRuntime::connect(
+            player.clone(),
+            plugin.clone(),
+            fast,
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let frame = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let outcome = session.handle_decision_frame(frame).await.unwrap();
+        let handle = match outcome {
+            DecisionHandlingOutcome::Dispatched {
+                action_handle,
+                playbook_id,
+            } => {
+                assert_eq!(playbook_id, Some(pb_id));
+                action_handle
+            }
+            other => panic!("expected Dispatched, got {other:?}"),
+        };
+
+        // Drain notifications until matching ogap/action_result arrives
+        let mut processed = false;
+        for _ in 0..5 {
+            if let Ok(notif) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                && notif.method == METHOD_ACTION_RESULT
+            {
+                let ar: ActionResultNotification = serde_json::from_value(notif.params).unwrap();
+                if ar.action_handle == handle {
+                    session.handle_action_result(ar).await.unwrap();
+                    processed = true;
+                    break;
+                }
+            }
+        }
+        assert!(processed, "expected ActionResultNotification for playbook");
+
+        let top = player
+            .memory
+            .lock()
+            .unwrap()
+            .top_active_playbooks("sandbox-mock-2d", "tactical_encounter", 5)
+            .unwrap();
+        assert_eq!(top[0].attempts, 1);
+        assert_eq!(top[0].successes, 1);
+    }
+
+    #[tokio::test]
+    async fn risk_governor_enforces_deterministic_high_value_cap() {
+        let (player, _) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let cfg = RiskGovernorConfig {
+            max_high_value_per_hour: 1,
+            ..Default::default()
+        };
+        let session = SessionRuntime::connect(
+            player,
+            plugin,
+            Arc::new(DisabledDecisionBrain),
+            test_auth(),
+            cfg,
+        )
+        .await
+        .unwrap();
+
+        let ok1 = session
+            .execute_slow_action(
+                "hv_1".into(),
+                "transfer_currency".into(),
+                serde_json::from_value(json!({"recipient": "Bob", "amount": 10})).unwrap(),
+                None,
+            )
+            .await;
+        assert!(ok1.is_ok());
+
+        let err2 = session
+            .execute_slow_action(
+                "hv_2".into(),
+                "transfer_currency".into(),
+                serde_json::from_value(json!({"recipient": "Bob", "amount": 10})).unwrap(),
+                None,
+            )
+            .await;
+        assert!(err2.is_err());
+    }
+}
