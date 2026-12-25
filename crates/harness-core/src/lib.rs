@@ -17,7 +17,8 @@ pub use brain::{
     HttpDecisionsProvider, HttpJsonTransport, KeepAliveHttpTransport, MockSlowBrain,
     OpenAiCompatConfig, OpenAiCompatSlowBrain, ProposedAction, ProposedCommitmentWrite,
     ProposedContactUpdate, ProposedMemoryWrite, RuleMockDecisionBrain, SessionControlCommand,
-    SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, SystemCurlTransport, UntrustedSnippet,
+    SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, SystemCurlTransport, TokenUsage,
+    UntrustedSnippet,
 };
 pub use channels::{
     ChannelEntryConfig, ChannelKind, ChannelsConfig, InboundChatMessage, InboundParseResult,
