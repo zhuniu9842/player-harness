@@ -423,7 +423,12 @@ impl SessionRuntime {
             &self.player.player_id,
             Some(&self.session_id),
             TelemetryKind::ActIssued,
-            json!({ "trace_id": trace_id, "action_name": action_name, "source": "slow_brain" }),
+            json!({
+                "trace_id": trace_id,
+                "action_name": action_name,
+                "args": args,
+                "source": "slow_brain",
+            }),
         );
 
         let rpc_res = self
@@ -432,7 +437,7 @@ impl SessionRuntime {
                 session_id: self.session_id.clone(),
                 trace_id: trace_id.clone(),
                 action_name: action_name.clone(),
-                args,
+                args: args.clone(),
                 expected_state_version,
                 sequence_steps: None,
             })
@@ -444,8 +449,28 @@ impl SessionRuntime {
             self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_override_completed");
         }
 
-        let act_res = rpc_res
-            .map_err(|e| HarnessError::Adapter(format!("act error {}: {}", e.code, e.message)))?;
+        let act_res = match rpc_res {
+            Ok(res) => res,
+            Err(e) => {
+                self.player.telemetry.emit(
+                    &self.player.player_id,
+                    Some(&self.session_id),
+                    TelemetryKind::ActRejected,
+                    json!({
+                        "trace_id": trace_id,
+                        "action_name": action_name,
+                        "args": args,
+                        "code": e.code,
+                        "message": e.message,
+                        "source": "slow_brain",
+                    }),
+                );
+                return Err(HarnessError::Adapter(format!(
+                    "act error {}: {}",
+                    e.code, e.message
+                )));
+            }
+        };
 
         self.player.telemetry.emit(
             &self.player.player_id,
@@ -477,14 +502,28 @@ impl SessionRuntime {
             }),
         );
 
-        // Defer if SlowOverride lease is currently held and unexpired
+        // Defer if SlowOverride or EscalatingHold lease is currently held and unexpired
         {
             let mut st = self.state.lock().await;
-            if let ControlLeaseState::SlowOverride { expires_at, .. } = st.lease {
-                if Utc::now() < expires_at {
-                    return Ok(DecisionHandlingOutcome::DeferredBySlowOverride);
+            match st.lease {
+                ControlLeaseState::SlowOverride { expires_at, .. } => {
+                    if Utc::now() < expires_at {
+                        return Ok(DecisionHandlingOutcome::DeferredBySlowOverride);
+                    }
+                    self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_override_expired");
                 }
-                self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_override_expired");
+                ControlLeaseState::EscalatingHold { since, .. } => {
+                    let hold_ttl = Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms);
+                    if Utc::now() - since < hold_ttl {
+                        return Ok(DecisionHandlingOutcome::DeferredBySlowOverride);
+                    }
+                    self.set_lease_locked(
+                        &mut st,
+                        ControlLeaseState::Fast,
+                        "escalating_hold_expired",
+                    );
+                }
+                ControlLeaseState::Fast => {}
             }
         }
 
@@ -565,12 +604,31 @@ impl SessionRuntime {
         if answer.chosen_candidate_id == ESCALATE_UNKNOWN_CANDIDATE
             || answer.confidence < self.risk_cfg.min_fast_confidence
         {
+            self.player.telemetry.emit(
+                &self.player.player_id,
+                Some(&self.session_id),
+                TelemetryKind::DecisionReply,
+                json!({
+                    "frame_id": frame.frame_id,
+                    "chosen_candidate": answer.chosen_candidate_id,
+                    "escalated": true,
+                    "confidence": answer.confidence,
+                    "latency_ms": answer.latency_ms,
+                    "usage": answer.usage,
+                }),
+            );
             let reason = format!(
                 "decision_escalated: chosen={} conf={:.2} tag={}",
                 answer.chosen_candidate_id, answer.confidence, answer.rationale_tag
             );
             let handles_to_cancel: Vec<String> = {
                 let mut st = self.state.lock().await;
+                // Re-check lease under lock to avoid TOCTOU when concurrent DecisionFrames race
+                if let ControlLeaseState::EscalatingHold { since, .. } = &st.lease
+                    && Utc::now() - *since < Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms)
+                {
+                    return Ok(DecisionHandlingOutcome::DeferredBySlowOverride);
+                }
                 self.set_lease_locked(
                     &mut st,
                     ControlLeaseState::EscalatingHold {
@@ -604,22 +662,20 @@ impl SessionRuntime {
                 .unwrap_or_default();
             let recalled_memories = {
                 if let Ok(mem) = self.player.memory.lock() {
-                    let mut hits = mem
-                        .recall_memories_scoped(
-                            &frame.context_id,
-                            Some(&self.manifest.game_id),
-                            6,
-                        )
-                        .unwrap_or_default();
-                    if hits.is_empty() {
-                        hits = mem.list_recent_memories(6).unwrap_or_default();
-                    }
-                    hits
+                    mem.recall_for_deliberation(
+                        &frame.context_id,
+                        Some(&self.manifest.game_id),
+                        4,
+                        4,
+                    )
+                    .unwrap_or_default()
                 } else {
                     vec![]
                 }
             };
-            if let Ok(resp) = self
+            let has_untrusted = !untrusted.is_empty();
+            let esc_started = std::time::Instant::now();
+            match self
                 .player
                 .slow_brain
                 .deliberate(&SlowBrainRequest {
@@ -633,9 +689,73 @@ impl SessionRuntime {
                     player_foundation: None,
                 })
                 .await
-                && resp.active_stance.is_some()
             {
-                self.set_active_stance(resp.active_stance).await;
+                Ok(resp) => {
+                    self.player.telemetry.emit(
+                        &self.player.player_id,
+                        Some(&self.session_id),
+                        TelemetryKind::SlowBrainDeliberation,
+                        json!({
+                            "source": "escalation",
+                            "frame_id": frame.frame_id,
+                            "provider": resp.provider_tag,
+                            "latency_ms": esc_started.elapsed().as_millis() as u64,
+                            "ok": true,
+                            "proposed_actions": resp.proposed_actions.len(),
+                            "thought_summary": resp.thought_summary,
+                            "usage": resp.usage,
+                        }),
+                    );
+                    if resp.active_stance.is_some() {
+                        self.set_active_stance(resp.active_stance).await;
+                    }
+                    if !resp.memory_writes.is_empty()
+                        && let Ok(mem) = self.player.memory.lock()
+                    {
+                        for mw in &resp.memory_writes {
+                            let scope = if mw.scope == "game" {
+                                crate::memory::MemoryScope::Game(self.manifest.game_id.clone())
+                            } else {
+                                crate::memory::MemoryScope::Global
+                            };
+                            let _ = mem.save_memory_scoped(
+                                scope,
+                                &self.manifest.game_id,
+                                crate::memory::MemoryLayer::Episodic,
+                                crate::memory::Provenance::SelfReflection,
+                                &mw.entities,
+                                &mw.content,
+                                0.6,
+                            );
+                        }
+                    }
+                    for act in resp.proposed_actions {
+                        let trace_id = format!("esc_{}", Uuid::new_v4().simple());
+                        let _ = self
+                            .execute_slow_action_with_context(
+                                trace_id,
+                                act.action_name,
+                                act.args,
+                                None,
+                                has_untrusted,
+                            )
+                            .await;
+                    }
+                }
+                Err(e) => {
+                    self.player.telemetry.emit(
+                        &self.player.player_id,
+                        Some(&self.session_id),
+                        TelemetryKind::SlowBrainDeliberation,
+                        json!({
+                            "source": "escalation",
+                            "frame_id": frame.frame_id,
+                            "latency_ms": esc_started.elapsed().as_millis() as u64,
+                            "ok": false,
+                            "error": e.to_string(),
+                        }),
+                    );
+                }
             }
 
             return Ok(DecisionHandlingOutcome::EscalatedToSlowBrain { reason });
@@ -665,21 +785,40 @@ impl SessionRuntime {
         }
 
         let trace_id = format!("fast_{}", Uuid::new_v4().simple());
-        let reply = self
+        let reply = match self
             .plugin
             .decision_reply(DecisionReplyParams {
                 session_id: self.session_id.clone(),
                 frame_id: frame.frame_id.clone(),
-                trace_id,
+                trace_id: trace_id.clone(),
                 expected_state_version: frame.state_version,
                 chosen_action: chosen.action_name.clone(),
                 sequence_steps: chosen.sequence_steps,
                 confidence: answer.confidence,
             })
             .await
-            .map_err(|e| {
-                HarnessError::Adapter(format!("decision_reply error {}: {}", e.code, e.message))
-            })?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.player.telemetry.emit(
+                    &self.player.player_id,
+                    Some(&self.session_id),
+                    TelemetryKind::ActRejected,
+                    json!({
+                        "trace_id": trace_id,
+                        "frame_id": frame.frame_id,
+                        "action_name": chosen.action_name,
+                        "code": e.code,
+                        "message": e.message,
+                        "source": "fast_brain",
+                    }),
+                );
+                return Err(HarnessError::Adapter(format!(
+                    "decision_reply error {}: {}",
+                    e.code, e.message
+                )));
+            }
+        };
 
         {
             let mut st = self.state.lock().await;
@@ -702,6 +841,7 @@ impl SessionRuntime {
                 "playbook_id": chosen.playbook_id,
                 "confidence": answer.confidence,
                 "latency_ms": answer.latency_ms,
+                "usage": answer.usage,
             }),
         );
 
@@ -1162,5 +1302,53 @@ mod tests {
         assert!(records.iter().any(|r| {
             r.kind == TelemetryKind::Event && r.payload["kind"] == "session_unmounted"
         }));
+    }
+
+    #[tokio::test]
+    async fn act_rejected_emits_telemetry_with_args_and_escalating_hold_debounces() {
+        let (player, sink) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let session = SessionRuntime::connect(
+            player,
+            plugin.clone(),
+            Arc::new(DisabledDecisionBrain),
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        // Trigger a synchronous rejection (stale expected_state_version -> -32003)
+        let mut args = Map::new();
+        args.insert("x".into(), json!(42));
+        let err = session
+            .execute_slow_action("tr_rej".into(), "move_to".into(), args, Some(999_999))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("-32003"));
+
+        let records = sink.snapshot();
+        assert!(records.iter().any(|r| {
+            r.kind == TelemetryKind::ActIssued
+                && r.payload["trace_id"] == "tr_rej"
+                && r.payload["args"]["x"] == 42
+        }));
+        assert!(records.iter().any(|r| {
+            r.kind == TelemetryKind::ActRejected
+                && r.payload["trace_id"] == "tr_rej"
+                && r.payload["code"] == -32003
+                && r.payload["args"]["x"] == 42
+        }));
+
+        // First escalation sets EscalatingHold; immediate second frame must be deferred (debounced)
+        let f1 = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let out1 = session.handle_decision_frame(f1).await.unwrap();
+        assert!(matches!(
+            out1,
+            DecisionHandlingOutcome::EscalatedToSlowBrain { .. }
+        ));
+        let f2 = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let out2 = session.handle_decision_frame(f2).await.unwrap();
+        assert_eq!(out2, DecisionHandlingOutcome::DeferredBySlowOverride);
     }
 }

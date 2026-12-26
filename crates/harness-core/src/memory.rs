@@ -440,13 +440,117 @@ impl PlayerMemoryStore {
     }
 
     pub fn mark_memories_consolidated(&self, ids: &[i64]) -> Result<()> {
-        for id in ids {
-            self.conn.execute(
-                "UPDATE memories SET consolidated = 1 WHERE id = ?1",
-                params![id],
-            )?;
+        if ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            let mut stmt = self
+                .conn
+                .prepare("UPDATE memories SET consolidated = 1 WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns pinned `Semantic` knowledge entries scoped to `global` + optional `active_game_id`,
+    /// ordered by importance so curated rules/guides are never evicted by episodic churn.
+    pub fn list_semantic_memories_scoped(
+        &self,
+        active_game_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let game_scope = active_game_id
+            .map(|g| format!("game:{g}"))
+            .unwrap_or_else(|| "global".to_string());
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
+            FROM memories
+            WHERE layer = 'semantic'
+              AND (scope = 'global' OR scope = ?1)
+            ORDER BY importance DESC, id ASC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![game_scope, limit as i64], Self::map_memory_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists recent non-semantic memories scoped to `global` + optional `active_game_id`.
+    pub fn list_recent_memories_scoped(
+        &self,
+        active_game_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let game_scope = active_game_id
+            .map(|g| format!("game:{g}"))
+            .unwrap_or_else(|| "global".to_string());
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
+            FROM memories
+            WHERE scope = 'global' OR scope = ?1
+            ORDER BY id DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![game_scope, limit as i64], Self::map_memory_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Unified deliberation recall: always pins scoped `Semantic` knowledge alongside FTS matches
+    /// (when `query` is non-empty) or recent scoped memories, deduplicated by memory ID.
+    pub fn recall_for_deliberation(
+        &self,
+        query: &str,
+        active_game_id: Option<&str>,
+        semantic_limit: usize,
+        recent_limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        let mut out = self.list_semantic_memories_scoped(active_game_id, semantic_limit)?;
+        let mut seen: std::collections::HashSet<i64> = out.iter().map(|m| m.id).collect();
+
+        let mut dynamic = if !query.trim().is_empty() {
+            self.recall_memories_scoped(query, active_game_id, recent_limit)?
+        } else {
+            Vec::new()
+        };
+        if dynamic.is_empty() {
+            dynamic = self.list_recent_memories_scoped(active_game_id, recent_limit)?;
+        }
+        for m in dynamic {
+            if seen.insert(m.id) {
+                out.push(m);
+            }
+        }
+        Ok(out)
     }
 
     // ---------------- Layer 1: Contacts & Commitments ----------------
@@ -995,5 +1099,64 @@ mod tests {
         store.retire_playbook(p2).unwrap();
         let all_a = store.top_active_playbooks("game_a", "encounter", 10).unwrap();
         assert_eq!(all_a.len(), 1);
+    }
+
+    #[test]
+    fn semantic_knowledge_survives_heavy_episodic_churn_and_transactional_consolidation() {
+        let store = PlayerMemoryStore::open_in_memory().unwrap();
+        let sem_id = store
+            .save_memory_scoped(
+                MemoryScope::Game("game_x".into()),
+                "game_x",
+                MemoryLayer::Semantic,
+                Provenance::SelfObservation,
+                "rules",
+                "Core rules for game_x",
+                0.95,
+            )
+            .unwrap();
+        let _other_sem = store
+            .save_memory_scoped(
+                MemoryScope::Game("game_y".into()),
+                "game_y",
+                MemoryLayer::Semantic,
+                Provenance::SelfObservation,
+                "rules",
+                "Secret rules for game_y",
+                0.99,
+            )
+            .unwrap();
+
+        let mut ep_ids = Vec::new();
+        for i in 0..30 {
+            let id = store
+                .save_memory_scoped(
+                    MemoryScope::Game("game_x".into()),
+                    "game_x",
+                    MemoryLayer::Episodic,
+                    Provenance::SelfObservation,
+                    "tick",
+                    &format!("episodic observation #{i}"),
+                    0.5,
+                )
+                .unwrap();
+            ep_ids.push(id);
+        }
+
+        let recalled = store
+            .recall_for_deliberation("", Some("game_x"), 4, 4)
+            .unwrap();
+        assert!(
+            recalled.iter().any(|m| m.id == sem_id),
+            "pinned semantic knowledge must not be evicted by episodic churn"
+        );
+        assert!(
+            !recalled.iter().any(|m| m.game_id == "game_y"),
+            "cross-game semantic isolation must hold"
+        );
+
+        store.mark_memories_consolidated(&ep_ids[..20]).unwrap();
+        let remaining = store.list_unconsolidated_episodic(50).unwrap();
+        assert_eq!(remaining.len(), 10);
     }
 }

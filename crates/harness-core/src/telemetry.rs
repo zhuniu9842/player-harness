@@ -4,7 +4,7 @@
 //! or tail an append-only JSONL replay file. No write-back or command-injection path exists.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,9 @@ pub enum TelemetryKind {
     Event,
     ActIssued,
     ActAccepted,
+    ActRejected,
     ActionResult,
+    SlowBrainDeliberation,
     DecisionFrame,
     DecisionReply,
     CancelIssued,
@@ -59,18 +61,39 @@ pub struct JsonlTelemetrySink {
 
 impl JsonlTelemetrySink {
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>> {
-        if let Some(parent) = path.as_ref().parent()
+        let p = path.as_ref();
+        if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let initial_seq = Self::read_last_seq(p);
+        let file = OpenOptions::new().create(true).append(true).open(p)?;
         let (tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
-            seq: AtomicU64::new(0),
+            seq: AtomicU64::new(initial_seq),
             file: Mutex::new(file),
             tx,
         }))
+    }
+
+    fn read_last_seq(path: &Path) -> u64 {
+        let Ok(f) = File::open(path) else {
+            return 0;
+        };
+        let mut max_seq = 0u64;
+        for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && let Some(s) = v.get("seq").and_then(Value::as_u64)
+            {
+                max_seq = max_seq.max(s);
+            }
+        }
+        max_seq
     }
 }
 
@@ -174,5 +197,40 @@ mod tests {
         let first = rx.try_recv().unwrap();
         assert_eq!(first.seq, 1);
         assert_eq!(first.kind, TelemetryKind::Handshake);
+    }
+
+    #[test]
+    fn jsonl_sink_resumes_monotonic_seq_across_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "harness_telemetry_resume_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let sink = JsonlTelemetrySink::open(&path).unwrap();
+            sink.emit("p1", Some("s1"), TelemetryKind::Handshake, json!({}));
+            sink.emit(
+                "p1",
+                Some("s1"),
+                TelemetryKind::ActRejected,
+                json!({"code": -32005}),
+            );
+        }
+        {
+            let sink2 = JsonlTelemetrySink::open(&path).unwrap();
+            sink2.emit(
+                "p1",
+                Some("s1"),
+                TelemetryKind::SlowBrainDeliberation,
+                json!({"ok": true}),
+            );
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        let seqs: Vec<u64> = content
+            .lines()
+            .filter_map(|l| serde_json::from_str::<TelemetryRecord>(l).ok())
+            .map(|r| r.seq)
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(seqs, vec![1, 2, 3]);
     }
 }

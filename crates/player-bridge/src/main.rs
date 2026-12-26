@@ -6,13 +6,14 @@
 //! causal feedback loop.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use harness_core::ogap::{
-    DecisionFrame, JsonRpcNotification, METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT,
-    MockOgapPlugin, ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
+    DecisionFrame, METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin,
+    ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
 };
 use harness_core::{
     CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliSubprocessConfig,
@@ -21,8 +22,8 @@ use harness_core::{
     HttpDecisionsProvider, InMemoryTelemetrySink, JsonlTelemetrySink, MemoryLayer, MemoryScope,
     MockSlowBrain, MultiChannelRouter, OpenAiCompatConfig, OpenAiCompatSlowBrain,
     PlayerMemoryStore, PlayerRuntime, Provenance, RiskGovernorConfig, SessionControlCommand,
-    SessionRuntime, SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, TelemetrySink,
-    UntrustedSnippet,
+    SessionRuntime, SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, TelemetryKind,
+    TelemetrySink, TokenUsage, UntrustedSnippet,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -316,7 +317,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let catalog = CartridgeCatalog::new(cartridge_entries);
-    let event_wakeup = Arc::new(tokio::sync::Notify::new());
+    let signals = BridgeSignals::new();
 
     let mut mounted: Option<MountedCartridge> = if start_offline {
         tracing::info!(
@@ -340,7 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     decision_brain.clone(),
                     auth_template.clone(),
                     cfg.risk_governor.clone(),
-                    event_wakeup.clone(),
+                    signals.clone(),
                 )
                 .await?,
             ),
@@ -349,6 +350,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Main slow-brain autonomous deliberation, cartridge lifecycle & offline commitment loop
+    let mut session_slow_usage = TokenUsage::default();
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
@@ -375,6 +377,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(|e| format!("observe failed: {} ({})", e.message, e.code))?;
 
+            let trusted_meta_bytes = serde_json::to_string(&obs.trusted_meta)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            player.telemetry.emit(
+                &cfg.player_id,
+                Some(&current.session.session_id),
+                TelemetryKind::Observation,
+                json!({
+                    "tick": tick,
+                    "channel": obs.channel,
+                    "state_version": obs.state_version,
+                    "trusted_meta_bytes": trusted_meta_bytes,
+                    "active_scene": obs.trusted_meta.get("active_scene"),
+                }),
+            );
+
             let memories = {
                 let mem = player.memory.lock().expect("memory lock");
                 let query_hint = obs
@@ -384,17 +402,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|arr| arr.last())
                     .and_then(|v| v.get("text").or_else(|| v.get("sender")).and_then(Value::as_str))
                     .unwrap_or("");
-                let mut found = if query_hint.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    mem.recall_memories_scoped(query_hint, Some(&current.session.manifest.game_id), 6)
-                        .unwrap_or_default()
-                };
-                if found.is_empty() {
-                    found = mem.list_recent_memories(6).unwrap_or_default();
-                }
-                found
+                mem.recall_for_deliberation(
+                    query_hint,
+                    Some(&current.session.manifest.game_id),
+                    6,
+                    4,
+                )
+                .unwrap_or_default()
             };
+
+            let action_schemas: Map<String, Value> = current
+                .session
+                .manifest
+                .actions
+                .iter()
+                .filter_map(|a| {
+                    let props = a.input_schema.get("properties").and_then(Value::as_object)?;
+                    if props.is_empty() {
+                        return None;
+                    }
+                    let keys: Vec<Value> = props.keys().map(|k| Value::String(k.clone())).collect();
+                    Some((a.name.clone(), Value::Array(keys)))
+                })
+                .collect();
 
             let mut trusted_ctx = json!({
                 "mode": "in_game",
@@ -402,6 +432,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "channel": obs.channel,
                 "state_version": obs.state_version,
                 "trusted_meta": obs.trusted_meta,
+                "action_arg_keys": action_schemas,
                 "available_cartridges": catalog.summary_for_brain(),
                 "lifecycle_hint": "You may set session_control to {\"op\":\"unmount\",\"reason\":\"...\"} to log out, or {\"op\":\"switch\",\"game_id\":\"...\",\"reason\":\"...\"} to switch to another available cartridge."
             });
@@ -438,15 +469,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 player_foundation: cfg.player_foundation.clone(),
             };
 
+            let delib_started = Instant::now();
+            let mut accepted_in_tick: u64 = 0;
+            let mut pre_act_res_gen = signals.action_result_gen.load(Ordering::Acquire);
             match slow_brain.deliberate(&req).await {
                 Ok(resp) => {
+                    let delib_ms = delib_started.elapsed().as_millis() as u64;
+                    if let Some(ref u) = resp.usage {
+                        session_slow_usage.add_assign(u);
+                    }
                     tracing::info!(
                         tick,
                         provider = %resp.provider_tag,
+                        latency_ms = delib_ms,
                         thought = %resp.thought_summary,
                         actions = resp.proposed_actions.len(),
+                        tick_tokens = resp.usage.as_ref().map(|u| u.total_tokens),
+                        session_slow_tokens = session_slow_usage.total_tokens,
                         session_control = ?resp.session_control,
                         "slow-brain deliberation completed"
+                    );
+                    player.telemetry.emit(
+                        &cfg.player_id,
+                        Some(&current.session.session_id),
+                        TelemetryKind::SlowBrainDeliberation,
+                        json!({
+                            "tick": tick,
+                            "provider": resp.provider_tag,
+                            "latency_ms": delib_ms,
+                            "ok": true,
+                            "proposed_actions": resp.proposed_actions.len(),
+                            "thought_summary": resp.thought_summary,
+                            "usage": resp.usage,
+                        }),
                     );
                     if resp.active_stance.is_some() {
                         current
@@ -455,6 +510,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                     }
                     persist_brain_outputs(&player, &current.session.manifest.game_id, &resp);
+                    // Snapshot action_result generation right before dispatching this tick's actions
+                    pre_act_res_gen = signals.action_result_gen.load(Ordering::Acquire);
                     for act in resp.proposed_actions {
                         action_sig.push_str(&act.action_name);
                         action_sig.push(';');
@@ -470,12 +527,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await
                         {
-                            Ok(res) => tracing::info!(
-                                action = %act.action_name,
-                                handle = %res.action_handle,
-                                sv = res.state_version,
-                                "slow-brain action accepted"
-                            ),
+                            Ok(res) => {
+                                accepted_in_tick += 1;
+                                tracing::info!(
+                                    action = %act.action_name,
+                                    handle = %res.action_handle,
+                                    sv = res.state_version,
+                                    "slow-brain action accepted"
+                                );
+                            }
                             Err(e) => tracing::warn!(
                                 action = %act.action_name,
                                 error = %e,
@@ -486,7 +546,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pending_control = resp.session_control;
                 }
                 Err(e) => {
-                    tracing::warn!(tick, error = %e, "slow-brain deliberation failed");
+                    let delib_ms = delib_started.elapsed().as_millis() as u64;
+                    tracing::warn!(tick, latency_ms = delib_ms, error = %e, "slow-brain deliberation failed");
+                    player.telemetry.emit(
+                        &cfg.player_id,
+                        Some(&current.session.session_id),
+                        TelemetryKind::SlowBrainDeliberation,
+                        json!({
+                            "tick": tick,
+                            "latency_ms": delib_ms,
+                            "ok": false,
+                            "error": e.to_string(),
+                        }),
+                    );
+                }
+            }
+
+            // Wait briefly for in-flight accepted actions to finish executing before observing the next tick,
+            // preventing stale pre-action snapshots and duplicate bursts.
+            if accepted_in_tick > 0 {
+                let target_gen = pre_act_res_gen + accepted_in_tick;
+                let settle_deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(cfg.tick_interval_ms.clamp(400, 3000));
+                while signals.action_result_gen.load(Ordering::Acquire) < target_gen {
+                    let now = tokio::time::Instant::now();
+                    if now >= settle_deadline {
+                        break;
+                    }
+                    let notified = signals.action_result_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if signals.action_result_gen.load(Ordering::Acquire) >= target_gen {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(settle_deadline - now, notified).await;
                 }
             }
 
@@ -507,7 +600,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (memories, commitments) = {
                 let mem = player.memory.lock().expect("memory lock");
                 (
-                    mem.list_recent_memories(6).unwrap_or_default(),
+                    mem.recall_for_deliberation("", None, 4, 4)
+                        .unwrap_or_default(),
                     mem.list_open_commitments().unwrap_or_default(),
                 )
             };
@@ -527,14 +621,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 available_actions: vec![],
                 player_foundation: cfg.player_foundation.clone(),
             };
+            let delib_started = Instant::now();
             match slow_brain.deliberate(&req).await {
                 Ok(resp) => {
+                    if let Some(ref u) = resp.usage {
+                        session_slow_usage.add_assign(u);
+                    }
                     tracing::info!(
                         tick,
                         provider = %resp.provider_tag,
                         thought = %resp.thought_summary,
+                        tick_tokens = resp.usage.as_ref().map(|u| u.total_tokens),
+                        session_slow_tokens = session_slow_usage.total_tokens,
                         session_control = ?resp.session_control,
                         "standby deliberation completed"
+                    );
+                    player.telemetry.emit(
+                        &cfg.player_id,
+                        None,
+                        TelemetryKind::SlowBrainDeliberation,
+                        json!({
+                            "tick": tick,
+                            "mode": "standby",
+                            "provider": resp.provider_tag,
+                            "latency_ms": delib_started.elapsed().as_millis() as u64,
+                            "ok": true,
+                            "proposed_actions": resp.proposed_actions.len(),
+                            "thought_summary": resp.thought_summary,
+                            "usage": resp.usage,
+                        }),
                     );
                     persist_brain_outputs(&player, "global", &resp);
                     pending_control = resp.session_control;
@@ -579,7 +694,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     decision_brain.clone(),
                                     auth_template.clone(),
                                     cfg.risk_governor.clone(),
-                                    event_wakeup.clone(),
+                                    signals.clone(),
                                 )
                                 .await
                                 {
@@ -610,8 +725,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if tick.is_multiple_of(10) {
-            let _ = player.run_sleep_consolidation(20);
+        if tick.is_multiple_of(10)
+            && let Err(e) = player.run_sleep_consolidation(20)
+        {
+            tracing::warn!(tick, error = %e, "sleep consolidation failed");
         }
 
         if max_ticks.is_some_and(|limit| tick >= limit) {
@@ -621,7 +738,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sleep_ms = if mounted.is_none() {
             cfg.stall_guard.max_backoff_ms.max(cfg.tick_interval_ms)
         } else if repeat_count >= cfg.stall_guard.repeat_threshold {
-            let shift = (repeat_count - cfg.stall_guard.repeat_threshold).min(5);
+            let shift = (repeat_count - cfg.stall_guard.repeat_threshold + 1).min(5);
             cfg.tick_interval_ms
                 .saturating_mul(1u64 << shift)
                 .min(cfg.stall_guard.max_backoff_ms)
@@ -636,11 +753,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "backoff/standby sleep active; will wake immediately on incoming game event"
             );
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
-            _ = event_wakeup.notified() => {
+        // Snapshot event generation AFTER tick actions settle so stale permits stored during
+        // slow-brain deliberation cannot cause an immediate premature wakeup.
+        let sleep_start_event_gen = signals.event_gen.load(Ordering::Acquire);
+        let sleep_deadline = tokio::time::Instant::now() + Duration::from_millis(sleep_ms);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= sleep_deadline {
+                break;
+            }
+            let notified = signals.event_wakeup.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if signals.event_gen.load(Ordering::Acquire) != sleep_start_event_gen {
                 repeat_count = 0;
                 tracing::info!("woke immediately on incoming OGAP event");
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_deadline - now) => { break; }
+                _ = notified => {
+                    if signals.event_gen.load(Ordering::Acquire) != sleep_start_event_gen {
+                        repeat_count = 0;
+                        tracing::info!("woke immediately on incoming OGAP event");
+                        break;
+                    }
+                }
             }
         }
     }
@@ -650,6 +788,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         m.notif_task.abort();
     }
     Ok(())
+}
+
+#[derive(Clone)]
+struct BridgeSignals {
+    event_wakeup: Arc<tokio::sync::Notify>,
+    event_gen: Arc<AtomicU64>,
+    action_result_notify: Arc<tokio::sync::Notify>,
+    action_result_gen: Arc<AtomicU64>,
+}
+
+impl BridgeSignals {
+    fn new() -> Self {
+        Self {
+            event_wakeup: Arc::new(tokio::sync::Notify::new()),
+            event_gen: Arc::new(AtomicU64::new(0)),
+            action_result_notify: Arc::new(tokio::sync::Notify::new()),
+            action_result_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 struct MountedCartridge {
@@ -664,7 +821,7 @@ async fn mount_cartridge_entry(
     decision_brain: Arc<dyn DecisionBrainProvider>,
     auth: PlayerAuth,
     risk_cfg: RiskGovernorConfig,
-    event_wakeup: Arc<tokio::sync::Notify>,
+    signals: BridgeSignals,
 ) -> Result<MountedCartridge, Box<dyn std::error::Error>> {
     let plugin: Arc<dyn OgapPlugin> = if entry.plugin_ws.eq_ignore_ascii_case("mock") {
         tracing::info!(game_id = %entry.game_id, "mounting built-in MockOgapPlugin cartridge");
@@ -687,11 +844,56 @@ async fn mount_cartridge_entry(
     let session_bg = session.clone();
     let mut notif_rx = plugin.subscribe_notifications();
     let notif_task = tokio::spawn(async move {
-        while let Ok(notif) = notif_rx.recv().await {
-            if notif.method == METHOD_EVENT {
-                event_wakeup.notify_one();
+        loop {
+            match notif_rx.recv().await {
+                Ok(notif) => {
+                    match notif.method.as_str() {
+                        METHOD_EVENT => {
+                            signals.event_gen.fetch_add(1, Ordering::Release);
+                            signals.event_wakeup.notify_one();
+                            session_bg.player.telemetry.emit(
+                                &session_bg.player.player_id,
+                                Some(&session_bg.session_id),
+                                TelemetryKind::Event,
+                                notif.params.clone(),
+                            );
+                            tracing::debug!(params = %notif.params, "ogap event received");
+                        }
+                        METHOD_ACTION_RESULT => {
+                            if let Ok(ar) = serde_json::from_value(notif.params)
+                                && let Err(e) = session_bg.handle_action_result(ar).await
+                            {
+                                tracing::warn!(error = %e, "action_result handling error");
+                            }
+                            signals.action_result_gen.fetch_add(1, Ordering::Release);
+                            signals.action_result_notify.notify_waiters();
+                        }
+                        METHOD_DECISION_FRAME => {
+                            if let Ok(frame) = serde_json::from_value::<DecisionFrame>(notif.params) {
+                                // Run decision frame handling off the notification loop so slow-brain
+                                // escalations never head-of-line block incoming events or action results.
+                                let sess = session_bg.clone();
+                                tokio::spawn(async move {
+                                    match sess.handle_decision_frame(frame).await {
+                                        Ok(out) => tracing::debug!(?out, "decision frame handled"),
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, "decision frame handling error");
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "plugin notification channel lagged; continuing notification loop"
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
-            handle_plugin_notification(&session_bg, notif).await;
         }
     });
 
@@ -710,7 +912,7 @@ fn persist_brain_outputs(player: &PlayerRuntime, default_game: &str, resp: &Slow
             } else {
                 MemoryScope::Global
             };
-            let _ = mem.save_memory_scoped(
+            if let Err(e) = mem.save_memory_scoped(
                 scope,
                 default_game,
                 MemoryLayer::Episodic,
@@ -718,7 +920,9 @@ fn persist_brain_outputs(player: &PlayerRuntime, default_game: &str, resp: &Slow
                 &mw.entities,
                 &mw.content,
                 0.6,
-            );
+            ) {
+                tracing::warn!(error = %e, "failed to persist memory write");
+            }
         }
         for cw in &resp.commitment_writes {
             let gid = if cw.game_id.trim().is_empty() {
@@ -726,7 +930,11 @@ fn persist_brain_outputs(player: &PlayerRuntime, default_game: &str, resp: &Slow
             } else {
                 cw.game_id.as_str()
             };
-            let _ = mem.add_commitment(gid, &cw.with_who, &cw.summary, cw.due_at.as_deref());
+            if let Err(e) =
+                mem.add_commitment(gid, &cw.with_who, &cw.summary, cw.due_at.as_deref())
+            {
+                tracing::warn!(error = %e, "failed to persist commitment write");
+            }
         }
         for cu in &resp.contact_updates {
             let gid = if cu.game_id.trim().is_empty() {
@@ -734,35 +942,15 @@ fn persist_brain_outputs(player: &PlayerRuntime, default_game: &str, resp: &Slow
             } else {
                 cu.game_id.as_str()
             };
-            let _ = mem.upsert_contact(
+            if let Err(e) = mem.upsert_contact(
                 gid,
                 &cu.in_game_name,
                 cu.external_contact.as_deref(),
                 &cu.notes,
-            );
-        }
-    }
-}
-
-async fn handle_plugin_notification(session: &Arc<SessionRuntime>, notif: JsonRpcNotification) {
-    match notif.method.as_str() {
-        METHOD_DECISION_FRAME => {
-            if let Ok(frame) = serde_json::from_value::<DecisionFrame>(notif.params) {
-                match session.handle_decision_frame(frame).await {
-                    Ok(out) => tracing::debug!(?out, "decision frame handled"),
-                    Err(e) => tracing::warn!(error = %e, "decision frame handling error"),
-                }
+            ) {
+                tracing::warn!(error = %e, "failed to persist contact update");
             }
         }
-        METHOD_ACTION_RESULT => {
-            if let Ok(ar) = serde_json::from_value(notif.params) {
-                let _ = session.handle_action_result(ar).await;
-            }
-        }
-        METHOD_EVENT => {
-            tracing::debug!(params = %notif.params, "ogap event received");
-        }
-        _ => {}
     }
 }
 
@@ -817,8 +1005,8 @@ async fn run_brain_self_test(
     };
     match fast.decide(&query).await {
         Ok(ans) => println!(
-            "  [OK] Fast Brain chose `{}` (confidence={:.2}, latency={}ms, tag={})",
-            ans.chosen_candidate_id, ans.confidence, ans.latency_ms, ans.rationale_tag
+            "  [OK] Fast Brain chose `{}` (confidence={:.2}, latency={}ms, tag={}, usage={:?})",
+            ans.chosen_candidate_id, ans.confidence, ans.latency_ms, ans.rationale_tag, ans.usage
         ),
         Err(e) => println!("  [FAIL] Fast Brain error: {e}"),
     }
@@ -836,10 +1024,11 @@ async fn run_brain_self_test(
     };
     match slow.deliberate(&req).await {
         Ok(resp) => println!(
-            "  [OK] Slow Brain ({}) replied: thought=`{}` proposed_actions={}",
+            "  [OK] Slow Brain ({}) replied: thought=`{}` proposed_actions={} usage={:?}",
             resp.provider_tag,
             resp.thought_summary,
-            resp.proposed_actions.len()
+            resp.proposed_actions.len(),
+            resp.usage
         ),
         Err(e) => println!("  [FAIL] Slow Brain error: {e}"),
     }
