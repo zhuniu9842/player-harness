@@ -3,6 +3,8 @@ name = "player-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Configuration-driven autonomous AI player runner with stall guard backoff and event-driven OGAP wakeup"
 
 [dependencies]

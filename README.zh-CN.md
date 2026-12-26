@@ -108,4 +108,9 @@ cargo run -p player-bridge -- --config players/player_01.json --env-file .env.lo
 - [docs/DESIGN.md](docs/DESIGN.md) — 架构设计、快慢双脑租约与记忆污点隔离
 - [docs/DECISIONS.md](docs/DECISIONS.md) — 架构决策记录（ADR）
 - [docs/ROADMAP.md](docs/ROADMAP.md) — 路线图
-- [CONTRIBUTING.md](CONTRIBUTING.md) | [SECURITY.md](SECURITY.md) | [COMMERCIAL.md](COMMERCIAL.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md) | [SECURITY.md](SECURITY.md) | [COMMERCIAL.md](COMMERCIAL.md) | [AUTHORS.md](AUTHORS.md)
+
+## 创作者与核心贡献者
+
+- **[@zhuniu9842](https://github.com/zhuniu9842)** — 发起人 & 维护者
+- **僵硬老爹 ([@q1325833367](https://github.com/q1325833367))** — 联合创作者 & 核心运行时贡献者

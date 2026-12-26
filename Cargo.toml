@@ -12,6 +12,8 @@ members = [
 version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
+authors = ["zhuniu9842", "僵硬老爹 <q1325833367@users.noreply.github.com>"]
+repository = "https://github.com/zhuniu9842/player-harness"
 
 [workspace.dependencies]
 async-trait = "0.1"

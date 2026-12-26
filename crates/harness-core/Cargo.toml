@@ -3,6 +3,8 @@ name = "harness-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Game-agnostic AI player runtime core: scoped SQLite memory, evolvable Playbooks, dual-brain lease, risk governor, and 9-channel offline chat router"
 
 [dependencies]

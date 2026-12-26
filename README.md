@@ -116,4 +116,9 @@ cargo run -p player-bridge -- --config players/player_01.json --env-file .env.lo
 - [docs/DESIGN.md](docs/DESIGN.md) — Architecture, Dual-Brain Lease & Memory Tainting
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture Decision Records (ADRs)
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Roadmap
-- [CONTRIBUTING.md](CONTRIBUTING.md) | [SECURITY.md](SECURITY.md) | [COMMERCIAL.md](COMMERCIAL.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md) | [SECURITY.md](SECURITY.md) | [COMMERCIAL.md](COMMERCIAL.md) | [AUTHORS.md](AUTHORS.md)
+
+## Creators & Core Contributors
+
+- **[@zhuniu9842](https://github.com/zhuniu9842)** — Creator & Maintainer
+- **僵硬老爹 ([@q1325833367](https://github.com/q1325833367))** — Co-Creator & Core Runtime Contributor

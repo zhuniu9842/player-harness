@@ -3,6 +3,8 @@ name = "harness-gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Local HTTP/WS Companion Console server, 9-channel bidirectional webhook hub, offline commitment scheduler, and optional MCP stdio bridge"
 
 [dependencies]
